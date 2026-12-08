@@ -1,76 +1,97 @@
-// teams.js — the 12 Indonesian clubs of GARUDA STRIKERS. Every team has its own
-// colours, ratings and an 11-man squad of Indonesian players with fixed names,
-// so each match-up feels different. Original names, invented for this game.
+// The 12 Indonesian teams of GARUDA STRIKERS: name, kit colours, a short tag and
+// three ratings (attack / defence / speed) that shape how fast and how sharp
+// each side plays. Player names are drawn from Indonesian name pools.
+import { randPick, shuffled } from './rng.js';
+
 export const TEAMS = [
-  { name: 'GARUDA JAKARTA', short: 'GRD', color: '#d21f2b', trim: '#ffffff', attack: 88, defense: 84, speed: 86 },
-  { name: 'KOMODO FC', short: 'KMD', color: '#1d7a3d', trim: '#ffd23f', attack: 82, defense: 85, speed: 80 },
-  { name: 'BORNEO UNITED', short: 'BRN', color: '#f08c00', trim: '#1b1b1b', attack: 84, defense: 80, speed: 83 },
-  { name: 'JAWA TIMUR', short: 'JTM', color: '#0b5fa5', trim: '#ffffff', attack: 81, defense: 82, speed: 84 },
-  { name: 'SUMATERA SELATAN', short: 'SMS', color: '#7b2fbe', trim: '#ffd23f', attack: 79, defense: 81, speed: 78 },
-  { name: 'BALI UNITED', short: 'BLI', color: '#e63946', trim: '#ffd23f', attack: 83, defense: 79, speed: 88 },
-  { name: 'PAPUA BINTANG', short: 'PPA', color: '#111111', trim: '#ff5d8f', attack: 86, defense: 78, speed: 90 },
-  { name: 'SULAWESI SELATAN', short: 'SLS', color: '#00838f', trim: '#ffffff', attack: 80, defense: 83, speed: 82 },
-  { name: 'KALIMANTAN BARAT', short: 'KLB', color: '#5d4037', trim: '#ffd23f', attack: 77, defense: 84, speed: 76 },
-  { name: 'LOMBOK FC', short: 'LMK', color: '#2e7d32', trim: '#ffffff', attack: 78, defense: 77, speed: 85 },
-  { name: 'MALUKU UTARA', short: 'MLU', color: '#1565c0', trim: '#ffd23f', attack: 76, defense: 80, speed: 81 },
-  { name: 'ACEH DARUSSALAM', short: 'ACH', color: '#c62828', trim: '#ffd23f', attack: 82, defense: 86, speed: 79 },
+  { name: 'GARUDA JAKARTA', short: 'GRD', color: '#e11d2e', trim: '#ffffff', attack: 88, defence: 85, speed: 86 },
+  { name: 'KOMODO FC', short: 'KMD', color: '#1e9e4a', trim: '#ffffff', attack: 84, defence: 83, speed: 85 },
+  { name: 'BORNEO UNITED', short: 'BRN', color: '#f07b0a', trim: '#1c1c1c', attack: 82, defence: 84, speed: 83 },
+  { name: 'JAWA TIMUR', short: 'JTM', color: '#1f6feb', trim: '#ffffff', attack: 86, defence: 82, speed: 84 },
+  { name: 'SUMATERA SELATAN', short: 'SUM', color: '#f5c400', trim: '#1c1c1c', attack: 83, defence: 85, speed: 82 },
+  { name: 'BALI UNITED', short: 'BLI', color: '#7b2fbe', trim: '#ffd94d', attack: 85, defence: 84, speed: 87 },
+  { name: 'PAPUA BINTANG', short: 'PPA', color: '#0e7c7b', trim: '#ffffff', attack: 84, defence: 86, speed: 88 },
+  { name: 'SULAWESI SELATAN', short: 'SLS', color: '#8b1e3f', trim: '#ffd94d', attack: 83, defence: 83, speed: 84 },
+  { name: 'KALIMANTAN BARAT', short: 'KLB', color: '#2e86ab', trim: '#ffffff', attack: 81, defence: 85, speed: 82 },
+  { name: 'LOMBOK FC', short: 'LMK', color: '#29b6f6', trim: '#0b2a4a', attack: 82, defence: 81, speed: 86 },
+  { name: 'MALUKU UTARA', short: 'MLK', color: '#e91e63', trim: '#ffffff', attack: 84, defence: 82, speed: 85 },
+  { name: 'ACEH DARUSSALAM', short: 'ACH', color: '#f5f5f5', trim: '#c62828', attack: 85, defence: 84, speed: 83 },
 ];
 
-// Formation anchors (u: 0 = own goal, 1 = opponent goal; v: 0 = top, 1 = bottom).
-// 1 GK, 4 DF, 4 MF, 2 FW — a 4-4-2.
-export const FORMATION = [
-  { role: 'GK', u: 0.05, v: 0.5 },
-  { role: 'DF', u: 0.2, v: 0.14 },
-  { role: 'DF', u: 0.18, v: 0.38 },
-  { role: 'DF', u: 0.18, v: 0.62 },
-  { role: 'DF', u: 0.2, v: 0.86 },
-  { role: 'MF', u: 0.4, v: 0.16 },
-  { role: 'MF', u: 0.38, v: 0.4 },
-  { role: 'MF', u: 0.38, v: 0.6 },
-  { role: 'MF', u: 0.4, v: 0.84 },
-  { role: 'FW', u: 0.6, v: 0.34 },
-  { role: 'FW', u: 0.6, v: 0.66 },
+const FIRST_NAMES = [
+  'Rizky', 'Bima', 'Andi', 'Fajar', 'Agus', 'Dedi', 'Eko', 'Putra', 'Arif', 'Bagas',
+  'Yoga', 'Rian', 'Ilham', 'Dimas', 'Wahyu', 'Sandi', 'Teguh', 'Hendra', 'Rudi', 'Joko',
+  'Fikri', 'Galih', 'Made', 'Komang', 'Ahmad', 'Budi', 'Dewi', 'Sigit', 'Raka', 'Feri',
 ];
 
-const FIRST = [
-  'Agus', 'Budi', 'Rizky', 'Fajar', 'Andi', 'Dedi', 'Eko', 'Yusuf', 'Rian', 'Dimas',
-  'Putra', 'Made', 'Wayan', 'Bambang', 'Slamet', 'Joko', 'Hendra', 'Ilham', 'Bagas', 'Arif',
-  'Teguh', 'Rudi', 'Sandi', 'Fikri', 'Doni', 'Asep', 'Udin', 'Tono', 'Hadi', 'Gilang',
-];
-const LAST = [
-  'Santoso', 'Pratama', 'Wijaya', 'Saputra', 'Nugroho', 'Setiawan', 'Hidayat', 'Ramadhan',
-  'Kurniawan', 'Gunawan', 'Firmansyah', 'Maulana', 'Siregar', 'Halim', 'Laksmana', 'Pangestu',
-  'Anggara', 'Mahendra', 'Suharto', 'Wibowo', 'Utama', 'Hakim', 'Rahman', 'Sutrisno',
+const LAST_NAMES = [
+  'Pratama', 'Saputra', 'Santoso', 'Wijaya', 'Kusuma', 'Ramadhan', 'Nugroho', 'Setiawan',
+  'Gunawan', 'Hidayat', 'Maulana', 'Firmansyah', 'Pangestu', 'Anggara', 'Maharani',
+  'Utama', 'Lestari', 'Prabowo', 'Siregar', 'Halim', 'Tanaka', 'Wibowo', 'Saputra',
+  'Rahmadani', 'Kurniawan', 'Hakim', 'Syahputra', 'Fauzi', 'Ariansyah', 'Hutabarat',
 ];
 
-function playerName(teamIndex, slot) {
-  const first = FIRST[(teamIndex * 7 + slot * 3) % FIRST.length];
-  const last = LAST[(teamIndex * 5 + slot * 11) % LAST.length];
-  return `${first} ${last}`;
-}
+/** 4-4-2 home spots as fractions of the pitch, home side attacking right. */
+export const FORMATION_442 = [
+  { role: 'GK', x: 0.04, y: 0.5 },
+  { role: 'DF', x: 0.2, y: 0.14 },
+  { role: 'DF', x: 0.2, y: 0.38 },
+  { role: 'DF', x: 0.2, y: 0.62 },
+  { role: 'DF', x: 0.2, y: 0.86 },
+  { role: 'MF', x: 0.44, y: 0.14 },
+  { role: 'MF', x: 0.44, y: 0.38 },
+  { role: 'MF', x: 0.44, y: 0.62 },
+  { role: 'MF', x: 0.44, y: 0.86 },
+  { role: 'FW', x: 0.68, y: 0.34 },
+  { role: 'FW', x: 0.68, y: 0.66 },
+];
 
-/** Build an 11-man squad for a team. `home` plays left-to-right. */
-export function buildSquad(team, home, rng) {
-  const teamIndex = TEAMS.indexOf(team);
-  return FORMATION.map((spot, i) => {
-    const pace = team.speed + rng.range(-6, 6);
+/**
+ * Build the 11 players of team `teamIndex` for a pitch of `pitchW` x `pitchH`
+ * pixels. `attackingRight` mirrors the formation; `rng` names the squad.
+ */
+export function makeSquad(teamIndex, rng, pitchW, pitchH, attackingRight) {
+  const team = TEAMS[teamIndex];
+  const used = new Set();
+  return FORMATION_442.map((spot, i) => {
+    let name = '';
+    for (let tries = 0; tries < 20 && (!name || used.has(name)); tries += 1) {
+      name = `${randPick(rng, FIRST_NAMES)} ${randPick(rng, LAST_NAMES)}`;
+    }
+    used.add(name);
+    const fx = attackingRight ? spot.x : 1 - spot.x;
+    const x = pitchW * fx;
+    const y = pitchH * spot.y;
     return {
-      name: playerName(teamIndex, i),
-      num: i === 0 ? 1 : i + 1,
+      team: teamIndex,
+      number: i + 1,
+      name,
       role: spot.role,
-      team: home ? 'home' : 'away',
-      home,
-      u: spot.u,
-      v: spot.v,
-      x: 0,
-      y: 0,
+      x,
+      y,
+      homeX: x,
+      homeY: y,
       vx: 0,
       vy: 0,
-      face: home ? 1 : -1,
       stamina: 100,
-      pace: Math.max(55, Math.min(99, Math.round(pace))),
-      skill: Math.round(team.attack + rng.range(-5, 5)),
-      hasBall: false,
+      sprinting: false,
+      speed: 150 + team.speed * 0.9,
     };
   });
+}
+
+/** The 8-team Piala Nusantara bracket, seeded from the 12-team list. */
+export function makeCupBracket(rng) {
+  const picked = shuffled(rng, TEAMS.map((_, i) => i)).slice(0, 8);
+  return {
+    round: 'Perempat Final',
+    roundIndex: 0,
+    pairs: [
+      [picked[0], picked[1]],
+      [picked[2], picked[3]],
+      [picked[4], picked[5]],
+      [picked[6], picked[7]],
+    ],
+    winners: [],
+  };
 }

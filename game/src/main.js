@@ -1,181 +1,192 @@
-// main.js — bootstrap and game loop. Screens: menu -> (cup bracket) -> match /
-// penalty shootout -> full time. Wires keyboard + mouse into the engine,
-// drains engine events into synth SFX, and freezes deterministic ?shot= scenes
-// for screenshots.
-import { createMatch, stepMatch, createCup, cupOpponent, advanceCup, CUP_ROUNDS } from './engine.js';
-import { TEAMS } from './teams.js';
-import { Sfx } from './audio.js';
-import { Input } from './input.js';
-import { applyShot } from './shots.js';
-import { drawMatch, drawMenu, drawFullTime, drawShootout, drawCupBracket, W, H } from './render.js';
+// Boot and the one loop: the menu, the match, the pause and the full-time
+// screen. Input is read every frame, the engine advances in fixed 1/60 s
+// steps, and the renderer paints what is there.
+//
+// ?seed=N fixes the weather, the crowd and every bounce.
+// ?shot=1|2|3|4 (with &seed=N) stages that scene instead of running the loop,
+// paints it twice and sets window.__shotReady for a screenshot.
+import { STEP, createMatch, stepMatch, startPenaltyShootout } from './engine.js';
+import { TEAMS, makeCupBracket } from './teams.js';
+import { createRng } from './rng.js';
+import { createAudio } from './audio.js';
+import {
+  ACTION_CONFIRM, ACTION_PAUSE, ACTION_PASS, ACTION_SHOOT, createInput,
+} from './input.js';
+import { createRenderer, SCREEN_TITLE, SCREEN_PLAY, SCREEN_PAUSED, SCREEN_OVER } from './render.js';
+import { stageShot } from './shots.js';
+import {
+  EVENT_GOAL, EVENT_PASS, EVENT_SHOT, EVENT_SAVE, EVENT_FULLTIME,
+} from './engine.js';
+
+const MAX_FRAME = 0.25;
+
+const params = new URLSearchParams(window.location.search);
+const shot = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
 
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-canvas.width = W;
-canvas.height = H;
+const status = document.getElementById('status');
+const renderer = createRenderer(canvas);
+const audio = createAudio();
 
-const sfx = new Sfx();
-const input = new Input(canvas);
-const params = new URLSearchParams(location.search);
-const shotParam = Number(params.get('shot') || 0);
-const seedParam = Number(params.get('seed') || 7);
-
-// screen: 'menu' | 'bracket' | 'match' | 'fulltime'
-let screen = 'menu';
-let menuSelection = 0;
-let state = createMatch(0, 1, { seed: seedParam });
-let cup = null;
-let shotFrozen = null;
-
-if (shotParam >= 1 && shotParam <= 4) {
-  shotFrozen = applyShot(shotParam, seedParam);
-  state = shotFrozen.state;
-  screen = shotFrozen.screen;
+function announce(message) {
+  status.textContent = message;
 }
 
-const statusEl = document.getElementById('status');
-function announce(text) {
-  if (statusEl) statusEl.textContent = text;
-}
-
-function startMatch(mode) {
-  const homeIdx = 0; // the player is always GARUDA JAKARTA
-  if (mode === 'penalty') {
-    state = createMatch(homeIdx, 1, { seed: (seedParam + Date.now()) % 100000, mode: 'penalty' });
-    state.phase = 'play';
-  } else if (mode === 'cup') {
-    cup = createCup(homeIdx, state.rng);
-    state = createMatch(homeIdx, cupOpponent(cup), { seed: (seedParam + Date.now()) % 100000, mode: 'cup', cup });
-    screen = 'match';
-    announce(`Piala Nusantara ${CUP_ROUNDS[0]}: Garuda Jakarta melawan ${state.away.name}`);
-    return;
-  } else {
-    const awayIdx = 1 + Math.floor(Math.random() * (TEAMS.length - 1));
-    state = createMatch(homeIdx, awayIdx, { seed: (seedParam + Date.now()) % 100000, mode: 'exhibition' });
+function runShot(name) {
+  const rng = createRng(seed);
+  const state = createMatch(rng, { seed, home: 0, away: 1, mode: 'exhibition' });
+  const scene = stageShot(name, state);
+  let painted = 0;
+  function paint() {
+    renderer.draw(state, scene.screen, { mode: 0, home: 0, away: 1 }, performance.now() / 1000);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
   }
-  screen = 'match';
-  announce(`Laga dimulai: ${state.home.name} melawan ${state.away.name}`);
+  requestAnimationFrame(paint);
 }
 
-function drainEvents() {
-  for (const ev of state.events) {
-    if (ev.type === 'pass') sfx.pass();
-    else if (ev.type === 'kick') sfx.kick();
-    else if (ev.type === 'bounce') sfx.bounce();
-    else if (ev.type === 'goal') sfx.goal();
-    else if (ev.type === 'save') sfx.save();
-    else if (ev.type === 'whistle') sfx.whistle(ev.times ?? 1);
+function runGame() {
+  const input = createInput(canvas);
+  const menu = { mode: 0, home: 0, away: 1 };
+  let screen = SCREEN_TITLE;
+  let state = null;
+  let accumulator = 0;
+  let last = performance.now();
+  let pendingActions = 0;
+  let titleState = null;
+  let titleKey = '';
+
+  window.addEventListener('keydown', (e) => {
+    if (screen !== SCREEN_TITLE) return;
+    if (e.key === 'ArrowUp') {
+      menu.mode = (menu.mode + 2) % 3;
+      audio.click();
+    } else if (e.key === 'ArrowDown') {
+      menu.mode = (menu.mode + 1) % 3;
+      audio.click();
+    } else if (e.key === 'ArrowLeft') {
+      menu.home = (menu.home + TEAMS.length - 1) % TEAMS.length;
+      menu.away = (menu.home + 1) % TEAMS.length;
+      audio.click();
+    } else if (e.key === 'ArrowRight') {
+      menu.home = (menu.home + 1) % TEAMS.length;
+      menu.away = (menu.home + 1) % TEAMS.length;
+      audio.click();
+    } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+      menu.mode = Number(e.key) - 1;
+      audio.click();
+    }
+  });
+  canvas.addEventListener('mousedown', () => audio.unlock());
+
+  function startMatch() {
+    const rng = createRng(seed);
+    const mode = menu.mode === 0 ? 'exhibition' : menu.mode === 1 ? 'cup' : 'penalty';
+    let cup = null;
+    let awayIdx = menu.away;
+    if (mode === 'cup') {
+      cup = makeCupBracket(rng);
+      cup.pairs[0][0] = menu.home;
+      if (cup.pairs[0][1] === menu.home) cup.pairs[0][1] = (menu.home + 3) % TEAMS.length;
+      awayIdx = cup.pairs[0][1];
+    }
+    state = createMatch(rng, {
+      seed, home: menu.home, away: awayIdx, mode,
+      weather: undefined, night: false,
+    });
+    state.cup = cup;
+    if (mode === 'penalty') startPenaltyShootout(state);
+    accumulator = 0;
+    screen = SCREEN_PLAY;
+    audio.whistle(false);
+    announce(`Bermain. ${TEAMS[menu.home].name} melawan ${TEAMS[awayIdx].name}. Operan beruntun melipatgandakan gol.`);
   }
-  state.events.length = 0;
-}
 
-function frameInput(polled) {
-  const move = input.moveVector();
-  const out = { move, pass: false, shoot: false, aim: null, confirm: false, passPoint: null };
-  if (state.mode === 'penalty') {
-    const s = state.shootout;
-    if (s) {
-      // Aim follows the mouse over the goal, or the arrow keys.
-      const aim = input.aimCell(s.aim);
-      if (polled.mouseX > 1080) {
-        const row = Math.max(0, Math.min(2, Math.floor((polled.mouseY - 282) / 104)));
-        aim.col = 2;
-        aim.row = row;
+  // One take of the edge-triggered actions per frame: confirm/pause are
+  // handled here, pass/shoot are kept for the next engine step.
+  function handleActions(actions) {
+    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) {
+      audio.click();
+      startMatch();
+    } else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Jeda.');
+    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      announce('Lanjut.');
+    }
+    pendingActions = actions & (ACTION_PASS | ACTION_SHOOT);
+  }
+
+  function step() {
+    if (!state) return;
+    const dir = input.direction();
+    const actions = pendingActions;
+    pendingActions = 0;
+    const mouse = input.mouse();
+    const stepInput = {
+      mx: dir.x,
+      my: dir.y,
+      sprint: input.sprinting(),
+      pass: (actions & ACTION_PASS) !== 0,
+      shoot: (actions & ACTION_SHOOT) !== 0,
+      mousePass: input.takeMousePass(),
+      mouseX: mouse.x,
+      mouseY: mouse.y,
+    };
+    const events = stepMatch(state, stepInput, STEP);
+    if (events & EVENT_GOAL) {
+      audio.goal();
+      announce(`GOOOL! ${state.goalPts} poin, rantai x${state.chain}.`);
+    } else if (events & EVENT_SHOT) audio.kick();
+    else if (events & EVENT_PASS) audio.pass();
+    if (events & EVENT_SAVE) audio.save();
+    if (events & EVENT_FULLTIME) {
+      audio.whistle(true);
+      screen = SCREEN_OVER;
+      announce(`Full time. ${state.winner >= 0 ? TEAMS[state.winner === 0 ? state.homeIdx : state.awayIdx].name : 'Seri'}.`);
+    }
+  }
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    last = now;
+    handleActions(input.takeActions());
+    if (screen === SCREEN_PLAY && state) {
+      while (accumulator >= STEP) {
+        step();
+        accumulator -= STEP;
+        if (screen !== SCREEN_PLAY) break;
       }
-      out.aim = aim;
-      out.confirm = polled.confirm;
+    } else {
+      accumulator = 0;
     }
-    return out;
-  }
-  out.pass = polled.pass;
-  out.shoot = polled.shoot;
-  if (polled.mouseClicked && state.ball.owner && state.ball.owner.team === 'home') {
-    out.pass = true;
-    out.passPoint = { x: polled.clickX, y: polled.clickY };
-  }
-  return out;
-}
-
-let last = performance.now();
-function loop(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  const polled = input.poll();
-  sfx.ensure();
-
-  if (shotFrozen) {
-    // Frozen scene: render only, no stepping, no clock.
-    render();
-    requestAnimationFrame(loop);
-    return;
-  }
-
-  if (screen === 'menu') {
-    if (polled.confirm && polled.mouseClicked) {
-      const y = polled.clickY;
-      if (y >= 320 && y < 392) menuSelection = 0;
-      else if (y >= 412 && y < 484) menuSelection = 1;
-      else if (y >= 504 && y < 576) menuSelection = 2;
-      else menuSelection = 0;
-      startMatch(['exhibition', 'cup', 'penalty'][menuSelection]);
-    }
-    if (input.pressed('1')) startMatch('exhibition');
-    else if (input.pressed('2')) startMatch('cup');
-    else if (input.pressed('3')) startMatch('penalty');
-    if (input.pressed('arrowdown')) menuSelection = Math.min(2, menuSelection + 1);
-    if (input.pressed('arrowup')) menuSelection = Math.max(0, menuSelection - 1);
-    if (input.pressed('enter')) startMatch(['exhibition', 'cup', 'penalty'][menuSelection]);
-  } else if (screen === 'bracket') {
-    if (polled.confirm) {
-      state = createMatch(0, cupOpponent(cup), { seed: (seedParam + Date.now()) % 100000, mode: 'cup', cup });
-      screen = 'match';
-    }
-  } else if (screen === 'match') {
-    if (state.phase !== 'fulltime') {
-      stepMatch(state, dt, frameInput(polled));
-      drainEvents();
-      if (state.phase === 'fulltime') {
-        screen = 'fulltime';
-        if (state.mode === 'cup' && state.cup) {
-          const res = advanceCup(state);
-          announce(res === 'champion' ? 'Juara Piala Nusantara!' : res === 'out' ? 'Tersingkir dari Piala Nusantara.' : 'Lolos ke ronde berikutnya!');
-        }
+    if (state) renderer.draw(state, screen, menu, now / 1000);
+    else {
+      // Title screen before the first match: a cached dummy state paints behind it.
+      const key = `${menu.home}-${menu.away}`;
+      if (key !== titleKey) {
+        titleKey = key;
+        titleState = createMatch(createRng(seed), { seed, home: menu.home, away: menu.away, mode: 'exhibition' });
       }
-    }
-  } else if (screen === 'fulltime') {
-    if (input.pressed('r')) {
-      if (state.mode === 'cup' && state.cup && !state.cup.userOut && state.cup.champion === null) {
-        screen = 'bracket';
-      } else {
-        startMatch(state.mode === 'cup' ? 'cup' : state.mode);
-      }
-    }
-    if (input.pressed('m')) {
-      screen = 'menu';
-      state = createMatch(0, 1, { seed: seedParam });
-      cup = null;
+      renderer.draw(titleState, SCREEN_TITLE, menu, now / 1000);
     }
   }
 
-  render();
-  requestAnimationFrame(loop);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      announce('Jeda.');
+    }
+  });
+
+  announce('GARUDA STRIKERS. Pilih mode dan tim, tekan Enter untuk mulai.');
+  requestAnimationFrame(frame);
 }
 
-function render() {
-  ctx.clearRect(0, 0, W, H);
-  if (screen === 'menu') drawMenu(ctx, state, menuSelection);
-  else if (screen === 'bracket') drawCupBracket(ctx, state);
-  else if (screen === 'fulltime') drawFullTime(ctx, state);
-  else if (state.mode === 'penalty') drawShootout(ctx, state);
-  else drawMatch(ctx, state);
-}
-
-// Expose the live state for debugging and for the screenshot harness.
-window.__game = {
-  get state() { return state; },
-  get screen() { return screen; },
-  startMatch,
-};
-
-announce('Garuda Strikers: Rantai Operan. Pilih mode untuk mulai.');
-requestAnimationFrame(loop);
+if (shot) runShot(shot);
+else runGame();

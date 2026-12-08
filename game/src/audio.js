@@ -1,82 +1,80 @@
-// audio.js — all sound is synthesised live with WebAudio: no audio files, no
-// network. Whistle, kick thump, pass click, goal horn and a crowd-cheer noise
-// burst, all original synth. Safe to call before any user gesture (no-ops).
-export class Sfx {
-  constructor() {
-    this.ctx = null;
-    this.muted = false;
-  }
+// WebAudio synth sound effects: every sound is built from oscillators and
+// filtered noise, so the game ships no audio files and never fetches one.
+export function createAudio() {
+  let ctx = null;
+  let master = null;
 
-  ensure() {
-    if (this.ctx) {
-      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
-      return;
-    }
+  function ensure() {
+    if (ctx) return ctx;
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      this.ctx = new AC();
+      if (!AC) return null;
+      ctx = new AC();
+      master = ctx.createGain();
+      master.gain.value = 0.35;
+      master.connect(ctx.destination);
     } catch {
-      this.ctx = null;
+      return null;
     }
+    return ctx;
   }
 
-  tone(freq, dur, type = 'sine', vol = 0.2, slideTo = null, delay = 0) {
-    if (!this.ctx || this.muted) return;
-    try {
-      const t0 = this.ctx.currentTime + delay;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, t0);
-      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
-      gain.gain.setValueAtTime(vol, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-      osc.connect(gain).connect(this.ctx.destination);
-      osc.start(t0);
-      osc.stop(t0 + dur + 0.02);
-    } catch {
-      /* audio is decoration, never fatal */
-    }
+  function tone(freq, dur, type, vol, slideTo) {
+    const c = ensure();
+    if (!c) return;
+    const osc = c.createOscillator();
+    const gain = c.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, c.currentTime);
+    if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, c.currentTime + dur);
+    gain.gain.setValueAtTime(vol, c.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start();
+    osc.stop(c.currentTime + dur);
   }
 
-  noise(dur, vol = 0.25, filterFreq = 1200, delay = 0) {
-    if (!this.ctx || this.muted) return;
-    try {
-      const t0 = this.ctx.currentTime + delay;
-      const len = Math.max(1, Math.floor(this.ctx.sampleRate * dur));
-      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-      const src = this.ctx.createBufferSource();
-      src.buffer = buf;
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'bandpass';
-      filter.frequency.value = filterFreq;
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(vol, t0);
-      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-      src.connect(filter).connect(gain).connect(this.ctx.destination);
-      src.start(t0);
-    } catch {
-      /* audio is decoration, never fatal */
-    }
+  function noise(dur, vol, filterFreq) {
+    const c = ensure();
+    if (!c) return;
+    const len = Math.floor(c.sampleRate * dur);
+    const buffer = c.createBuffer(1, len, c.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
+    const src = c.createBufferSource();
+    src.buffer = buffer;
+    const filter = c.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = filterFreq;
+    const gain = c.createGain();
+    gain.gain.setValueAtTime(vol, c.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start();
   }
 
-  click() { this.tone(880, 0.06, 'square', 0.08); }
-  pass() { this.tone(520, 0.09, 'triangle', 0.16, 780); }
-  kick() { this.tone(150, 0.12, 'sine', 0.3, 60); this.noise(0.06, 0.1, 500); }
-  bounce() { this.tone(220, 0.05, 'sine', 0.08, 140); }
-  whistle(times = 1) {
-    for (let i = 0; i < times; i++) this.tone(2350, 0.28, 'square', 0.1, 2100, i * 0.34);
-  }
-  goal() {
-    // Horn: three rising notes, then the crowd roars.
-    this.tone(392, 0.5, 'sawtooth', 0.14, 523);
-    this.tone(523, 0.5, 'sawtooth', 0.14, 659, 0.12);
-    this.tone(659, 0.8, 'sawtooth', 0.16, 784, 0.24);
-    this.noise(1.6, 0.3, 900, 0.15);
-    this.noise(1.2, 0.2, 2400, 0.3);
-  }
-  save() { this.noise(0.25, 0.18, 700); this.tone(300, 0.2, 'sine', 0.12, 120); }
+  return {
+    /** Short boot blip when the page gains audio. */
+    unlock() { ensure(); },
+    click() { tone(660, 0.07, 'square', 0.12); },
+    pass() { tone(300, 0.09, 'triangle', 0.25, 520); },
+    kick() { tone(140, 0.14, 'sine', 0.5, 60); noise(0.08, 0.2, 900); },
+    bounce() { tone(220, 0.06, 'sine', 0.18, 140); },
+    whistle(long) {
+      tone(2350, long ? 0.7 : 0.25, 'square', 0.16);
+      tone(2380, long ? 0.7 : 0.25, 'square', 0.1);
+    },
+    save() { noise(0.25, 0.3, 1400); tone(180, 0.2, 'sawtooth', 0.15, 90); },
+    /** Goal cheer: crowd noise swell under a rising major chord. */
+    goal() {
+      noise(1.4, 0.5, 1100);
+      tone(523, 0.5, 'triangle', 0.22);
+      tone(659, 0.5, 'triangle', 0.22);
+      tone(784, 0.7, 'triangle', 0.26);
+      tone(1047, 0.9, 'triangle', 0.2);
+    },
+  };
 }

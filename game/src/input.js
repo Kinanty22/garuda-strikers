@@ -1,85 +1,77 @@
-// input.js — keyboard (WASD/arrows, Space pass, Shift shoot) and mouse
-// (click = pass toward the cursor, or aim in a penalty). One poll per frame.
-export class Input {
-  constructor(canvas) {
-    this.keys = new Set();
-    this.mouse = { x: 0, y: 0, clicked: false, clickX: 0, clickY: 0 };
-    this._passQueued = false;
-    this._shootQueued = false;
-    this._confirmQueued = false;
-    this.canvas = canvas;
-    this._onKeyDown = (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
-      if (e.repeat) return;
-      this.keys.add(e.key.toLowerCase());
-      if (e.key === ' ') this._passQueued = true;
-      if (e.key === 'Shift') this._shootQueued = true;
-      if (e.key === 'Enter') this._confirmQueued = true;
-    };
-    this._onKeyUp = (e) => this.keys.delete(e.key.toLowerCase());
-    this._onMouse = (e) => {
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      this.mouse.x = (e.clientX - rect.left) * scaleX;
-      this.mouse.y = (e.clientY - rect.top) * scaleY;
-    };
-    this._onClick = (e) => {
-      this._onMouse(e);
-      this.mouse.clicked = true;
-      this.mouse.clickX = this.mouse.x;
-      this.mouse.clickY = this.mouse.y;
-      this._passQueued = true;
-      this._confirmQueued = true;
-    };
-    window.addEventListener('keydown', this._onKeyDown);
-    window.addEventListener('keyup', this._onKeyUp);
-    canvas.addEventListener('mousemove', this._onMouse);
-    canvas.addEventListener('click', this._onClick);
+// Keyboard + mouse input. Movement keys give a direction vector; Space passes,
+// Shift shoots, a mouse click passes toward the cursor, Enter confirms menus,
+// P pauses. Actions are edge-triggered and consumed once per step.
+export const ACTION_CONFIRM = 1;
+export const ACTION_PAUSE = 2;
+export const ACTION_PASS = 4;
+export const ACTION_SHOOT = 8;
+
+export function createInput(canvas) {
+  const keys = new Set();
+  let actions = 0;
+  let mouseX = 0;
+  let mouseY = 0;
+  let mousePass = false;
+
+  function keyDown(e) {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+    if (e.repeat) return;
+    keys.add(e.key.toLowerCase());
+    if (e.key === 'Enter' || e.key === ' ') actions |= ACTION_CONFIRM;
+    if (e.key.toLowerCase() === 'p') actions |= ACTION_PAUSE;
+    if (e.key === ' ') actions |= ACTION_PASS;
+    if (e.key === 'Shift') actions |= ACTION_SHOOT;
+  }
+  function keyUp(e) {
+    keys.delete(e.key.toLowerCase());
+  }
+  function mouseMove(e) {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = ((e.clientX - rect.left) / rect.width) * 1280;
+    mouseY = ((e.clientY - rect.top) / rect.height) * 720;
+  }
+  function mouseDown(e) {
+    mouseMove(e);
+    mousePass = true;
+    actions |= ACTION_CONFIRM;
   }
 
-  /** Movement vector from WASD / arrow keys, normalised. */
-  moveVector() {
-    let x = 0;
-    let y = 0;
-    if (this.keys.has('a') || this.keys.has('arrowleft')) x -= 1;
-    if (this.keys.has('d') || this.keys.has('arrowright')) x += 1;
-    if (this.keys.has('w') || this.keys.has('arrowup')) y -= 1;
-    if (this.keys.has('s') || this.keys.has('arrowdown')) y += 1;
-    const len = Math.hypot(x, y);
-    return len > 0 ? { x: x / len, y: y / len } : { x: 0, y: 0 };
-  }
+  window.addEventListener('keydown', keyDown);
+  window.addEventListener('keyup', keyUp);
+  canvas.addEventListener('mousemove', mouseMove);
+  canvas.addEventListener('mousedown', mouseDown);
 
-  /** Aim cell (0..2, 0..2) for a penalty, from mouse position or arrow keys. */
-  aimCell(defaultCell) {
-    const cell = { ...defaultCell };
-    if (this.keys.has('arrowleft')) cell.col = 0;
-    if (this.keys.has('arrowright')) cell.col = 2;
-    if (this.keys.has('arrowup')) cell.row = 0;
-    if (this.keys.has('arrowdown')) cell.row = 2;
-    return cell;
-  }
-
-  /** Drain one frame's worth of queued actions. */
-  poll() {
-    const out = {
-      pass: this._passQueued,
-      shoot: this._shootQueued,
-      confirm: this._confirmQueued,
-      mouseClicked: this.mouse.clicked,
-      clickX: this.mouse.clickX,
-      clickY: this.mouse.clickY,
-      mouseX: this.mouse.x,
-      mouseY: this.mouse.y,
-    };
-    this._passQueued = false;
-    this._shootQueued = false;
-    this._confirmQueued = false;
-    this.mouse.clicked = false;
-    return out;
-  }
-
-  pressed(key) {
-    return this.keys.has(key.toLowerCase());
-  }
+  return {
+    /** Movement direction this frame, normalised (-1..1 on each axis). */
+    direction() {
+      let x = 0;
+      let y = 0;
+      if (keys.has('a') || keys.has('arrowleft')) x -= 1;
+      if (keys.has('d') || keys.has('arrowright')) x += 1;
+      if (keys.has('w') || keys.has('arrowup')) y -= 1;
+      if (keys.has('s') || keys.has('arrowdown')) y += 1;
+      if (x !== 0 && y !== 0) {
+        x *= 0.7071;
+        y *= 0.7071;
+      }
+      return { x, y };
+    },
+    sprinting() {
+      return keys.has('shift');
+    },
+    mouse() {
+      return { x: mouseX, y: mouseY, pass: mousePass };
+    },
+    takeMousePass() {
+      const p = mousePass;
+      mousePass = false;
+      return p;
+    },
+    /** Edge-triggered actions since the last call. */
+    takeActions() {
+      const a = actions;
+      actions = 0;
+      return a;
+    },
+  };
 }

@@ -1,130 +1,180 @@
-// engine.js — the match simulation. Pure logic, no DOM, no canvas: Node can import
-// it and play-test a whole match. The twist: CHAIN — every consecutive pass by
-// one team raises the chain (x1, x2, x3...), speeds the ball up, and multiplies
-// the value of the next goal: a goal is worth GOL x RANTAI points. Losing the
-// ball or letting it out of play breaks the chain.
-import { makeRng } from './rng.js';
-import { TEAMS, buildSquad } from './teams.js';
+// Match engine: players, ball physics, the pass-chain rule, stamina, wind,
+// weather, the clock and the penalty shootout. Pure logic, no window or
+// canvas, so Node can play-test it headlessly.
+import { TEAMS, makeSquad } from './teams.js';
+import { randInt, randPick } from './rng.js';
 
-export const PITCH = { x: 60, y: 100, w: 1160, h: 540 };
-export const GOAL_HALF = 78; // half-height of the goal mouth, in px
-export const GOAL_DEPTH = 30;
-export const MATCH_MINUTES = 90;
-export const CUP_MINUTES = 45;
-export const CENTER = { x: PITCH.x + PITCH.w / 2, y: PITCH.y + PITCH.h / 2 };
-export const WEATHERS = [
-  { name: 'Cerah', wind: { x: 0, y: 0 }, windLabel: 'Tenang', rain: false },
-  { name: 'Berangin', wind: { x: 55, y: -18 }, windLabel: 'Timur Laut 55', rain: false },
-  { name: 'Hujan', wind: { x: -25, y: 30 }, windLabel: 'Barat Daya 30', rain: true },
-  { name: 'Angin Kencang', wind: { x: -80, y: 12 }, windLabel: 'Barat 80', rain: false },
-];
+export const STEP = 1 / 60;
+export const MATCH_SECONDS = 90;
+export const PITCH = { x: 60, y: 112, w: 1160, h: 556 };
+export const GOAL_CY = PITCH.y + PITCH.h / 2;
+export const GOAL_HALF = 58;
+export const PLAYER_R = 11;
 
-export const CUP_ROUNDS = ['Perempat Final', 'Semifinal', 'Final'];
+export const EVENT_NONE = 0;
+export const EVENT_PASS = 1;
+export const EVENT_SHOT = 2;
+export const EVENT_GOAL = 4;
+export const EVENT_SAVE = 8;
+export const EVENT_CHAIN_BREAK = 16;
+export const EVENT_FULLTIME = 32;
 
-export const GOAL_VALUE_CAP = 8; // a goal is worth at most GOL x8, however long the chain
+const WEATHERS = ['sunny', 'rain', 'wind'];
 
-function clamp(v, min, max) {
-  return v < min ? min : v > max ? max : v;
+/** Goal points for a goal scored on a chain of `chain` passes: 1 base point, +1 per pass, capped at 8. A solo goal is worth 1. */
+export function goalPoints(chain) {
+  return Math.min(Math.max(chain - 1, 1), 8);
 }
+
+/** Pass speed in px/s: every link in the chain makes the ball travel faster. */
+export function passSpeed(chain) {
+  return 380 + chain * 60;
+}
+
+/** Ball speed shown on the HUD, km/h. */
+export function ballKmh(speedPx) {
+  return Math.round(speedPx * 0.14);
+}
+
 function dist(ax, ay, bx, by) {
-  return Math.hypot(ax - bx, ay - by);
+  return Math.hypot(bx - ax, by - ay);
 }
 
-/** Create a fresh match. `mode`: 'exhibition' | 'cup' | 'penalty'. */
-export function createMatch(homeIdx, awayIdx, opts = {}) {
-  const seed = opts.seed ?? 20261207;
-  const rng = makeRng(seed);
-  const mode = opts.mode ?? 'exhibition';
-  const weather = opts.weather ?? rng.pick(WEATHERS);
-  const night = opts.night ?? rng.chance(0.3);
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+export function createMatch(rng, opts = {}) {
+  const homeIdx = opts.home ?? 0;
+  let awayIdx = opts.away ?? 1;
+  if (awayIdx === homeIdx) awayIdx = (homeIdx + 1) % TEAMS.length;
+  const weather = opts.weather ?? randPick(rng, WEATHERS);
+  const windStrength = weather === 'wind' ? randInt(rng, 8, 18) : weather === 'rain' ? randInt(rng, 3, 8) : randInt(rng, 0, 5);
+  const windAngle = rng() * Math.PI * 2;
   const state = {
-    mode,
-    seed,
     rng,
-    home: TEAMS[homeIdx],
-    away: TEAMS[awayIdx],
-    homePlayers: buildSquad(TEAMS[homeIdx], true, rng),
-    awayPlayers: buildSquad(TEAMS[awayIdx], false, rng),
-    ball: { x: CENTER.x, y: CENTER.y, vx: 0, vy: 0, z: 0, vz: 0, owner: null, flight: null, lastTouch: 'home', saveRolled: false },
-    goals: { home: 0, away: 0 },
-    points: { home: 0, away: 0 },
+    seed: opts.seed ?? 7,
+    mode: opts.mode ?? 'exhibition',
+    weather,
+    night: opts.night ?? false,
+    wind: {
+      x: Math.cos(windAngle) * windStrength * 2.2,
+      y: Math.sin(windAngle) * windStrength * 2.2,
+      kmh: windStrength,
+    },
+    time: 0,
+    phase: 'play',
+    homeIdx,
+    awayIdx,
+    home: makeSquad(homeIdx, rng, PITCH.w, PITCH.h, true),
+    away: makeSquad(awayIdx, rng, PITCH.w, PITCH.h, false),
+    homePoints: 0,
+    awayPoints: 0,
+    homeGoals: 0,
+    awayGoals: 0,
+    ball: {
+      x: PITCH.x + PITCH.w / 2, y: GOAL_CY, z: 0,
+      vx: 0, vy: 0, vz: 0,
+      owner: null, trail: [], passTeam: -1, passTarget: null, shot: false,
+      lastTouch: null, freeTime: 0,
+    },
     chain: 0,
-    chainTeam: null,
-    clock: 0,
-    duration: opts.duration ?? (mode === 'cup' ? CUP_MINUTES : MATCH_MINUTES),
-    phase: 'kickoff',
-    phaseT: 0,
-    weather: weather.name,
-    wind: weather.wind,
-    windLabel: weather.windLabel,
-    rain: weather.rain,
-    night,
-    commentary: [`Kick-off! ${TEAMS[homeIdx].name} vs ${TEAMS[awayIdx].name}.`],
-    events: [],
-    controlled: 9, // index into homePlayers: a forward, near the ball at kickoff
-    goalBanner: null,
-    kickoffTeam: 'home',
-    firstTo: mode === 'exhibition' ? 3 : null,
-    stats: { passes: 0, shots: 0, saves: 0, turnovers: 0, topChain: 0 },
-    cup: opts.cup ?? null,
-    shootout: mode === 'penalty' ? createShootoutState(rng) : null,
-    winner: null,
-    scorers: [],
+    longestChain: 0,
+    passes: 0,
+    shots: 0,
+    saves: 0,
+    controlled: 6,
+    possession: 0,
+    goalTimer: 0,
+    goalTeam: -1,
+    goalScorer: null,
+    goalPts: 0,
+    pendingFulltime: false,
+    crowd: 0,
+    confetti: [],
+    rain: [],
+    commentary: ['Peluit dibunyikan. GARUDA STRIKERS dimulai!'],
+    pressing: false,
+    tackleTimer: 0,
+    factLine: false,
+    cup: null,
+    penalty: null,
+    winner: -1,
+    winReason: '',
+    passHold: 0,
   };
-  placePlayers(state);
-  resetKickoff(state, 'home');
+  // Crowd seats and rain drops are seeded once per match.
+  state.crowdSeats = [];
+  for (let i = 0; i < 340; i += 1) {
+    state.crowdSeats.push({
+      x: 40 + rng() * 1200,
+      row: i % 2 === 0 ? 0 : 1,
+      top: rng() < 0.5,
+      hue: rng(),
+      phase: rng() * Math.PI * 2,
+    });
+  }
+  for (let i = 0; i < 90; i += 1) {
+    state.rain.push({ x: rng() * 1280, y: rng() * 720, s: 500 + rng() * 300 });
+  }
+  kickoff(state, 0);
   return state;
 }
 
-export function placePlayers(state) {
-  for (const p of [...state.homePlayers, ...state.awayPlayers]) {
-    const u = p.home ? p.u : 1 - p.u;
-    p.x = PITCH.x + u * PITCH.w;
-    p.y = PITCH.y + p.v * PITCH.h;
-    p.vx = 0;
-    p.vy = 0;
-    p.hasBall = false;
-    p.stamina = 100;
-  }
-}
-
-export function resetKickoff(state, team) {
-  placePlayers(state);
-  state.ball.x = CENTER.x;
-  state.ball.y = CENTER.y;
+/** Place both teams in formation and give the ball to `team` (0 home, 1 away). */
+export function kickoff(state, team) {
+  const place = (players, attackingRight) => {
+    players.forEach((p) => {
+      p.x = PITCH.x + p.homeX;
+      p.y = PITCH.y + p.homeY;
+      p.vx = 0;
+      p.vy = 0;
+      p.stamina = Math.min(100, p.stamina + 25);
+    });
+  };
+  place(state.home, true);
+  place(state.away, false);
+  const takers = team === 0 ? state.home : state.away;
+  const taker = takers[9];
+  taker.x = PITCH.x + PITCH.w / 2 - (team === 0 ? 26 : -26);
+  taker.y = GOAL_CY;
+  state.ball.x = PITCH.x + PITCH.w / 2;
+  state.ball.y = GOAL_CY;
+  state.ball.z = 0;
   state.ball.vx = 0;
   state.ball.vy = 0;
-  state.ball.z = 0;
   state.ball.vz = 0;
-  state.ball.flight = null;
-  state.ball.saveRolled = false;
-  const kickers = team === 'home' ? state.homePlayers : state.awayPlayers;
-  const kicker = kickers[9];
-  kicker.x = CENTER.x - (team === 'home' ? 14 : -14);
-  kicker.y = CENTER.y;
-  state.ball.owner = kicker;
-  kicker.hasBall = true;
-  state.ball.lastTouch = team;
-  state.kickoffTeam = team;
-  state.phase = 'kickoff';
-  state.phaseT = 0;
-  state.goalBanner = null;
-  state.controlled = team === 'home' ? 9 : state.controlled;
+  state.ball.owner = taker;
+  state.ball.trail = [];
+  state.ball.passTeam = -1;
+  state.ball.passTarget = null;
+  state.ball.shot = false;
+  state.ball.lastTouch = null;
+  state.ball.freeTime = 0;
+  state.chain = 0;
+  state.possession = team;
+  state.controlled = nearestOutfield(state.home, state.ball.x, state.ball.y);
+  state.passHold = 0;
 }
 
-function say(state, text) {
-  state.commentary.push(text);
-  if (state.commentary.length > 4) state.commentary.shift();
+function nearestOutfield(players, x, y) {
+  let best = 1;
+  let bestD = Infinity;
+  for (let i = 1; i < players.length; i += 1) {
+    const d = dist(players[i].x, players[i].y, x, y);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  return best;
 }
 
-function speedOf(p) {
-  return (150 + p.pace * 1.1) * (0.65 + 0.35 * (p.stamina / 100));
-}
-
-function nearestPlayer(players, x, y) {
+function nearestPlayer(players, x, y, exclude) {
   let best = null;
   let bestD = Infinity;
   for (const p of players) {
+    if (p === exclude) continue;
     const d = dist(p.x, p.y, x, y);
     if (d < bestD) {
       bestD = d;
@@ -134,26 +184,83 @@ function nearestPlayer(players, x, y) {
   return best;
 }
 
-function teamPlayers(state, team) {
-  return team === 'home' ? state.homePlayers : state.awayPlayers;
+function say(state, text) {
+  state.commentary.push(text);
+  if (state.commentary.length > 4) state.commentary.shift();
 }
 
-function otherTeam(team) {
-  return team === 'home' ? 'away' : 'home';
+function spawnConfetti(state) {
+  state.confetti = [];
+  for (let i = 0; i < 90; i += 1) {
+    state.confetti.push({
+      x: 300 + state.rng() * 680,
+      y: 120 + state.rng() * 120,
+      vx: (state.rng() - 0.5) * 120,
+      vy: 40 + state.rng() * 120,
+      color: ['#ffd94d', '#e11d2e', '#ffffff', '#1f6feb', '#1e9e4a'][i % 5],
+      life: 2.2 + state.rng(),
+      size: 4 + state.rng() * 5,
+    });
+  }
 }
 
-/** Choose the best pass target: a teammate ahead in the given direction. */
-export function choosePassTarget(state, passer, dirX, dirY) {
-  const mates = teamPlayers(state, passer.team).filter((p) => p !== passer);
+/** Kick the ball from `passer` to `target`. The chain grows when a teammate takes it. */
+export function passTo(state, passer, target) {
+  const ball = state.ball;
+  const d = Math.max(1, dist(passer.x, passer.y, target.x, target.y));
+  const speed = passSpeed(state.chain);
+  ball.vx = ((target.x - passer.x) / d) * speed;
+  ball.vy = ((target.y - passer.y) / d) * speed;
+  ball.vz = d > 260 ? 320 : 260;
+  ball.x = passer.x;
+  ball.y = passer.y;
+  ball.owner = null;
+  ball.passTeam = passer.team === state.homeIdx ? 0 : 1;
+  ball.passTarget = target;
+  ball.shot = false;
+  ball.lastTouch = passer;
+  ball.freeTime = 0;
+  state.possession = ball.passTeam;
+}
+
+/** Shoot at the opponent's goal from `shooter`, with a rising arc. */
+export function shootAtGoal(state, shooter) {
+  const ball = state.ball;
+  const attackingRight = shooter.team === state.homeIdx;
+  const goalX = attackingRight ? PITCH.x + PITCH.w : PITCH.x;
+  const aimY = GOAL_CY + (state.rng() - 0.5) * (GOAL_HALF * 1.5);
+  const d = Math.max(1, dist(shooter.x, shooter.y, goalX, aimY));
+  const speed = 700 + state.chain * 40;
+  ball.vx = ((goalX - shooter.x) / d) * speed;
+  ball.vy = ((aimY - shooter.y) / d) * speed;
+  ball.vz = 200 + state.rng() * 90;
+  ball.x = shooter.x;
+  ball.y = shooter.y;
+  ball.owner = null;
+  ball.passTeam = -1;
+  ball.passTarget = null;
+  ball.shot = true;
+  ball.lastTouch = shooter;
+  ball.freeTime = 0;
+  state.shots += 1;
+  return EVENT_SHOT;
+}
+
+/** Best teammate to pass to from `passer` in direction (`dirX`, `dirY`): aligned, forward and open. */
+export function bestPassTarget(state, passer, dirX, dirY) {
+  const mates = (passer.team === state.homeIdx ? state.home : state.away).filter((p) => p !== passer);
   let best = null;
   let bestScore = -Infinity;
   for (const m of mates) {
     const dx = m.x - passer.x;
     const dy = m.y - passer.y;
     const d = Math.hypot(dx, dy) || 1;
-    const align = (dx * dirX + dy * dirY) / d; // 1 = straight ahead
-    const openness = 60 / (1 + nearestOpponentDist(state, m));
-    const score = align * 2 - d / 400 - openness;
+    const align = (dx * dirX + dy * dirY) / d;
+    const forward = passer.team === state.homeIdx ? dx / d : -dx / d;
+    const foes = passer.team === state.homeIdx ? state.away : state.home;
+    const nearestFoe = nearestPlayer(foes, m.x, m.y, null);
+    const openness = nearestFoe ? dist(m.x, m.y, nearestFoe.x, nearestFoe.y) : 200;
+    const score = align * 2 + forward * 0.8 + Math.min(openness, 200) / 200 - d / 900 + (m.role === 'FW' ? 0.3 : 0);
     if (score > bestScore) {
       bestScore = score;
       best = m;
@@ -162,753 +269,511 @@ export function choosePassTarget(state, passer, dirX, dirY) {
   return best;
 }
 
-function nearestOpponentDist(state, player) {
-  const foes = teamPlayers(state, otherTeam(player.team));
-  let best = Infinity;
-  for (const f of foes) best = Math.min(best, dist(f.x, f.y, player.x, player.y));
-  return best;
-}
-
-/** Pass the ball from its owner toward a target teammate (or a point). */
-export function doPass(state, targetX, targetY) {
-  const ball = state.ball;
-  if (!ball.owner) return false;
-  const passer = ball.owner;
-  let target = null;
-  if (targetX !== undefined && targetY !== undefined) {
-    target = nearestPlayer(teamPlayers(state, passer.team).filter((p) => p !== passer), targetX, targetY);
-  } else {
-    target = choosePassTarget(state, passer, passer.face, 0);
-  }
-  if (!target) return false;
-  const dx0 = target.x - passer.x;
-  const dy0 = target.y - passer.y;
-  const d0 = Math.hypot(dx0, dy0) || 1;
-  // Longer chains are riskier: the ball flies faster but wilder, so a long
-  // chain can die on an off-target pass. Error grows with the chain.
-  const errMag = Math.min(64, 8 + state.chain * 4);
-  const errA = state.rng.range(0, Math.PI * 2);
-  const aimX = target.x + Math.cos(errA) * state.rng.range(0, errMag);
-  const aimY = target.y + Math.sin(errA) * state.rng.range(0, errMag);
-  const dx = aimX - passer.x;
-  const dy = aimY - passer.y;
-  const d = Math.hypot(dx, dy) || 1;
-  // CHAIN speeds the ball: +12% per link, capped at +120%.
-  const boost = 1 + Math.min(1.2, 0.12 * state.chain);
-  const speed = Math.min(920, 430 * boost);
-  ball.owner = null;
-  passer.hasBall = false;
-  ball.vx = (dx / d) * speed;
-  ball.vy = (dy / d) * speed;
-  ball.z = 0;
-  ball.vz = 0;
-  ball.flight = { team: passer.team, target, from: passer, startedAt: state.clock };
-  ball.lastTouch = passer.team;
-  state.events.push({ type: 'pass' });
-  return true;
-}
-
-/** Shoot at the opponent goal. A shot rises (z arc) and flies faster with chain. */
-export function doShoot(state) {
-  const ball = state.ball;
-  if (!ball.owner) return false;
-  const shooter = ball.owner;
-  const attackingRight = shooter.team === 'home';
-  const goalX = attackingRight ? PITCH.x + PITCH.w : PITCH.x;
-  const goalY = CENTER.y + (state.rng.range(-1, 1) * GOAL_HALF * 0.6);
-  const dx = goalX - shooter.x;
-  const dy = goalY - shooter.y;
-  const d = Math.hypot(dx, dy) || 1;
-  const boost = 1 + Math.min(1.0, 0.1 * state.chain);
-  const speed = Math.min(980, 640 * boost);
-  ball.owner = null;
-  shooter.hasBall = false;
-  ball.vx = (dx / d) * speed;
-  ball.vy = (dy / d) * speed;
-  ball.z = 1;
-  ball.vz = 260;
-  ball.flight = { team: shooter.team, target: null, from: shooter, shot: true };
-  ball.lastTouch = shooter.team;
-  ball.saveRolled = false;
-  state.stats.shots++;
-  state.events.push({ type: 'kick' });
-  return true;
-}
-
-function receiveBall(state, player, viaPass) {
-  const ball = state.ball;
-  ball.owner = player;
-  player.hasBall = true;
-  ball.vx = 0;
-  ball.vy = 0;
-  ball.z = 0;
-  ball.vz = 0;
-  ball.flight = null;
-  ball.lastTouch = player.team;
-  if (viaPass) {
-    // Only a completed pass to its intended target extends the chain.
-    if (state.chainTeam === player.team) {
-      state.chain += 1;
-    } else {
-      state.chain = 1;
-      state.chainTeam = player.team;
-    }
-    state.stats.topChain = Math.max(state.stats.topChain, state.chain);
-    state.stats.passes++;
-    if (state.chain >= 3) {
-      say(state, `Rantai operan x${state.chain}! ${player.name} menjaga bola tetap hidup.`);
-    }
-  } else if (state.chainTeam !== null && state.chainTeam !== player.team) {
-    // A loose ball picked up by the other team ends the chain without a pass.
-    state.chain = 0;
-    state.chainTeam = null;
-  }
-}
-
-function breakChain(state, why) {
-  if (state.chain > 0) {
-    say(state, `Rantai x${state.chain} putus — ${why}.`);
-    state.events.push({ type: 'turnover' });
-    state.stats.turnovers++;
-  }
-  state.chain = 0;
-  state.chainTeam = null;
-}
-
-function awardGoal(state, team) {
-  const value = Math.min(GOAL_VALUE_CAP, Math.max(1, state.chain));
-  state.goals[team]++;
-  state.points[team] += value;
-  const scorer = state.ball.lastTouch === team ? state.ball.flight?.from?.name : null;
-  state.scorers.push({ team, value, chain: state.chain, minute: Math.floor(state.clock) + 1, scorer });
-  state.goalBanner = {
-    team,
-    value,
-    chain: state.chain,
-    text: value > 1 ? `GOOOL! +${value} POIN — RANTAI x${state.chain}` : 'GOOOL!',
-  };
-  say(state, `GOL ${state[team].name}! ${value > 1 ? `Rantai x${state.chain} melipatgandakan gol jadi +${value} poin!` : 'Skor bertambah 1 poin.'}`);
-  state.events.push({ type: 'goal' });
-  state.chain = 0;
-  state.chainTeam = null;
-  state.phase = 'goal';
-  state.phaseT = 0;
-}
-
-function giveThrowIn(state, team, x, y) {
-  const ball = state.ball;
-  ball.vx = 0;
-  ball.vy = 0;
-  ball.z = 0;
-  ball.vz = 0;
-  ball.flight = null;
-  ball.x = clamp(x, PITCH.x + 20, PITCH.x + PITCH.w - 20);
-  ball.y = clamp(y, PITCH.y + 20, PITCH.y + PITCH.h - 20);
-  const taker = nearestPlayer(teamPlayers(state, team), ball.x, ball.y);
-  taker.x = ball.x;
-  taker.y = ball.y;
-  ball.owner = taker;
-  taker.hasBall = true;
-  ball.lastTouch = team;
-  say(state, `Bola keluar — lemparan ke dalam untuk ${state[team].name}.`);
-}
-
-function keeperSaveRoll(state) {
-  const ball = state.ball;
-  const defending = ball.vx > 0 ? 'away' : 'home'; // ball flying right: away defends
-  const keeper = teamPlayers(state, defending)[0];
-  const shotPower = Math.hypot(ball.vx, ball.vy);
-  if (shotPower < 500) return false;
-  const saveProb = clamp(0.2 + (keeper.skill - 78) * 0.006 - state.chain * 0.012, 0.05, 0.5);
-  if (state.rng.chance(saveProb)) {
-    ball.owner = keeper;
-    keeper.hasBall = true;
-    ball.vx = 0;
-    ball.vy = 0;
-    ball.z = 0;
-    ball.vz = 0;
-    ball.flight = null;
-    state.stats.saves++;
-    breakChain(state, 'kiper menangkap tembakan');
-    say(state, `Penyelamatan gemilang ${keeper.name}!`);
-    state.events.push({ type: 'save' });
-    return true;
-  }
-  return false;
-}
-
-function stepBall(state, dt) {
-  const ball = state.ball;
-  if (ball.owner) {
-    const o = ball.owner;
-    ball.x = o.x + o.face * 12;
-    ball.y = o.y + 6;
-    ball.z = 0;
-    return;
-  }
-  // Wind pushes a free ball; rain makes the pitch heavier.
-  const friction = state.rain ? 0.55 : 0.35;
-  ball.vx += state.wind.x * dt * 0.35;
-  ball.vy += state.wind.y * dt * 0.35;
-  ball.x += ball.vx * dt;
-  ball.y += ball.vy * dt;
-  const decay = Math.exp(-friction * dt);
-  ball.vx *= decay;
-  ball.vy *= decay;
-  if (ball.z > 0 || ball.vz > 0) {
-    ball.vz -= 900 * dt;
-    ball.z += ball.vz * dt;
-    if (ball.z <= 0) {
-      ball.z = 0;
-      ball.vz = Math.abs(ball.vz) > 120 ? -ball.vz * 0.35 : 0;
-      if (Math.abs(ball.vz) > 0) state.events.push({ type: 'bounce' });
-    }
-  }
-  const speed = Math.hypot(ball.vx, ball.vy);
-  if (speed < 12 && !ball.flight) {
-    ball.vx = 0;
-    ball.vy = 0;
-  }
-
-  // Goal-line crossing (only a free ball can score). Outside the mouth it is out.
-  const inMouth = Math.abs(ball.y - CENTER.y) < GOAL_HALF;
-  if (ball.x <= PITCH.x && ball.vx < 0) {
-    if (inMouth && ball.z < 26) {
-      awardGoal(state, 'away');
-      return;
-    }
-    breakChain(state, 'bola keluar lapangan');
-    giveThrowIn(state, otherTeam(ball.lastTouch), PITCH.x + 60, ball.y);
-    return;
-  }
-  if (ball.x >= PITCH.x + PITCH.w && ball.vx > 0) {
-    if (inMouth && ball.z < 26) {
-      awardGoal(state, 'home');
-      return;
-    }
-    breakChain(state, 'bola keluar lapangan');
-    giveThrowIn(state, otherTeam(ball.lastTouch), PITCH.x + PITCH.w - 60, ball.y);
-    return;
-  }
-  // Side lines: out of play, chain broken, throw-in.
-  if (ball.y <= PITCH.y || ball.y >= PITCH.y + PITCH.h) {
-    breakChain(state, 'bola keluar lapangan');
-    giveThrowIn(state, otherTeam(ball.lastTouch), ball.x, ball.y <= PITCH.y ? PITCH.y + 60 : PITCH.y + PITCH.h - 60);
-    return;
-  }
-
-  // Keeper save roll on a shot near the goal.
-  if (ball.flight?.shot && !ball.saveRolled) {
-    const nearRight = ball.x > PITCH.x + PITCH.w - 150 && ball.vx > 0;
-    const nearLeft = ball.x < PITCH.x + 150 && ball.vx < 0;
-    if (nearRight || nearLeft) {
-      ball.saveRolled = true;
-      if (keeperSaveRoll(state)) return;
-    }
-  }
-
-  // Flight: a pass finds its receiver, or an opponent cuts it out.
-  if (ball.flight) {
-    const flight = ball.flight;
-    const mates = teamPlayers(state, flight.team);
-    const foes = teamPlayers(state, otherTeam(flight.team));
-    let receiver = null;
-    let receiverD = Infinity;
-    for (const m of mates) {
-      if (m === flight.from) continue;
-      const d = dist(m.x, m.y, ball.x, ball.y);
-      if (d < receiverD) {
-        receiverD = d;
-        receiver = m;
-      }
-    }
-    let interceptor = null;
-    let interD = Infinity;
-    for (const f of foes) {
-      const d = dist(f.x, f.y, ball.x, ball.y);
-      if (d < interD) {
-        interD = d;
-        interceptor = f;
-      }
-    }
-    if (flight.shot) {
-      // A shot is only received if it dies down; otherwise it flies on.
-      if (speed < 60 && receiverD < 40) receiveBall(state, receiver, false);
-      return;
-    }
-    if (receiverD < 26) {
-      if (receiver === flight.target) {
-        receiveBall(state, receiver, true);
-      } else {
-        // The pass missed its man: possession stays, but the chain breaks.
-        breakChain(state, 'operan tidak sampai ke tujuan');
-        receiveBall(state, receiver, false);
-        say(state, `${receiver.name} menyambut operan liar itu.`);
-      }
-      return;
-    }
-    if (interD < 30 && speed > 40) {
-      ball.flight = null;
-      ball.owner = interceptor;
-      interceptor.hasBall = true;
-      ball.vx = 0;
-      ball.vy = 0;
-      ball.lastTouch = interceptor.team;
-      breakChain(state, `${interceptor.name} memotong operan`);
-      say(state, `${interceptor.name} memotong operan!`);
-      return;
-    }
-    // Pass died without a receiver: nearest player picks it up loose.
-    if (speed < 25) {
-      ball.flight = null;
-      const all = [...mates, ...foes];
-      const near = nearestPlayer(all, ball.x, ball.y);
-      if (near && dist(near.x, near.y, ball.x, ball.y) < 46) {
-        if (near.team !== flight.team) breakChain(state, 'operan mati di tengah jalan');
-        receiveBall(state, near, false);
-      }
-    }
-  } else if (!ball.owner && speed < 25) {
-    // Loose ball: the closest player traps it.
-    const all = [...state.homePlayers, ...state.awayPlayers];
-    const near = nearestPlayer(all, ball.x, ball.y);
-    if (near && dist(near.x, near.y, ball.x, ball.y) < 30) {
-      receiveBall(state, near, false);
-    }
-  }
-}
-
-function aiMovePlayer(state, p, dt, hasBallTeam) {
-  const ball = state.ball;
-  const attackingRight = p.team === 'home';
-  const goalX = attackingRight ? PITCH.x + PITCH.w : PITCH.x;
-  const anchorU = p.home ? p.u : 1 - p.u;
-  let tx = PITCH.x + anchorU * PITCH.w;
-  let ty = PITCH.y + p.v * PITCH.h;
-  const ballPull = 0.3;
-  tx = tx + (ball.x - tx) * ballPull;
-  ty = ty + (ball.y - ty) * ballPull;
-  let speedMul = 0.8;
-
-  if (p.role === 'GK') {
-    tx = attackingRight ? PITCH.x + 46 : PITCH.x + PITCH.w - 46;
-    ty = clamp(ball.y, CENTER.y - 70, CENTER.y + 70);
-    speedMul = 1.0;
-  } else if (ball.flight && !ball.flight.shot && p.team === ball.flight.team) {
-    // During a pass only the intended receiver runs onto the ball; the rest
-    // hold their shape, so a pass finds its man instead of the nearest body.
-    if (p === ball.flight.target) {
-      tx = ball.x + ball.vx * 0.2;
-      ty = ball.y + ball.vy * 0.2;
-      speedMul = 1.0;
-    } else {
-      tx = PITCH.x + anchorU * PITCH.w + (attackingRight ? 30 : -30);
-      ty = PITCH.y + p.v * PITCH.h;
-      speedMul = 0.5;
-    }
-  } else if (ball.owner === p) {
-    // Dribble toward goal, veering away from the nearest foe.
-    const foes = teamPlayers(state, otherTeam(p.team));
-    const foe = nearestPlayer(foes, p.x, p.y);
-    tx = goalX;
-    ty = p.y + (foe && foe.y > p.y ? -70 : 70);
-    speedMul = 0.62;
-    // AI shoots when close, passes when crowded.
-    const dGoal = Math.abs(goalX - p.x);
-    if (dGoal < 320 && state.rng.chance(0.035)) {
-      doShoot(state);
-      return;
-    }
-    if (foe && dist(foe.x, foe.y, p.x, p.y) < 90 && state.rng.chance(0.05)) {
-      doPass(state);
-      return;
-    }
-  } else if (ball.owner && ball.owner.team === p.team) {
-    // Support the carrier: spread out, stay onside-ish.
-    tx = PITCH.x + anchorU * PITCH.w + (attackingRight ? 40 : -40);
-    ty = PITCH.y + p.v * PITCH.h;
-    speedMul = 0.55;
-  } else if (!ball.owner || ball.owner.team !== p.team) {
-    // Defend: the two closest press the ball (or cut a pass lane), the rest hold shape.
-    const mates = teamPlayers(state, p.team);
-    const sorted = [...mates].sort((a, b) => dist(a.x, a.y, ball.x, ball.y) - dist(b.x, b.y, ball.x, ball.y));
-    if (sorted[0] === p || sorted[1] === p) {
-      if (ball.flight && !ball.flight.shot) {
-        // Cut the pass: run at where the ball is going, not where it is.
-        tx = ball.x + ball.vx * 0.25;
-        ty = ball.y + ball.vy * 0.25;
-      } else {
-        tx = ball.x;
-        ty = ball.y;
-      }
-      speedMul = 0.97;
-    }
-  }
-  moveToward(p, tx, ty, speedOf(p) * speedMul, dt);
-  if (p.role !== 'GK') p.face = attackingRight ? 1 : -1;
-}
-
-function moveToward(p, tx, ty, speed, dt) {
+function movePlayer(p, tx, ty, dt, maxSpeed) {
   const dx = tx - p.x;
   const dy = ty - p.y;
   const d = Math.hypot(dx, dy);
   if (d < 4) {
-    p.vx = 0;
-    p.vy = 0;
+    p.vx *= 0.8;
+    p.vy *= 0.8;
     return;
   }
-  const s = Math.min(speed, (d / dt) * 0.9);
-  p.vx = (dx / d) * s;
-  p.vy = (dy / d) * s;
+  const sp = Math.min(maxSpeed, d * 6);
+  p.vx = (dx / d) * sp;
+  p.vy = (dy / d) * sp;
   p.x += p.vx * dt;
   p.y += p.vy * dt;
-  const moving = Math.hypot(p.vx, p.vy) > 120;
-  p.stamina = clamp(p.stamina + (moving ? -2.2 : 4.5) * dt, 8, 100);
+  p.x = clamp(p.x, PITCH.x, PITCH.x + PITCH.w);
+  p.y = clamp(p.y, PITCH.y, PITCH.y + PITCH.h);
 }
 
-function separatePlayers(state) {
-  const all = [...state.homePlayers, ...state.awayPlayers];
-  for (let i = 0; i < all.length; i++) {
-    for (let j = i + 1; j < all.length; j++) {
-      const a = all[i];
-      const b = all[j];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 0.01 && d < 26) {
-        const push = (26 - d) / 2;
-        const nx = dx / d;
-        const ny = dy / d;
-        a.x -= nx * push;
-        a.y -= ny * push;
-        b.x += nx * push;
-        b.y += ny * push;
+function teamOf(state, player) {
+  return player.team === state.homeIdx ? 0 : 1;
+}
+
+function goalScored(state, team) {
+  const pts = goalPoints(state.chain);
+  if (team === 0) {
+    state.homePoints += pts;
+    state.homeGoals += 1;
+  } else {
+    state.awayPoints += pts;
+    state.awayGoals += 1;
+  }
+  state.goalTeam = team;
+  state.goalPts = pts;
+  state.goalScorer = state.ball.shot ? 'tendangan keras' : 'penyelesaian dingin';
+  state.longestChain = Math.max(state.longestChain, state.chain);
+  state.phase = 'goal';
+  state.goalTimer = 3.0;
+  state.crowd = 1;
+  spawnConfetti(state);
+  const scorer = TEAMS[team === 0 ? state.homeIdx : state.awayIdx].name;
+  say(state, `GOOOL! ${scorer} +${pts} POIN — rantai x${state.chain}!`);
+  if (state.mode === 'exhibition' && (state.homeGoals >= 3 || state.awayGoals >= 3)) {
+    state.pendingFulltime = true;
+  }
+  return EVENT_GOAL;
+}
+
+function endMatch(state) {
+  state.phase = 'fulltime';
+  state.crowd = 0.4;
+  let winner = -1;
+  let reason = 'Skor imbang — rantai terpanjang jadi penentu.';
+  if (state.homePoints !== state.awayPoints) {
+    winner = state.homePoints > state.awayPoints ? 0 : 1;
+    reason = 'Poin terbanyak menang.';
+  } else if (state.homeGoals !== state.awayGoals) {
+    winner = state.homeGoals > state.awayGoals ? 0 : 1;
+    reason = 'Gol terbanyak menang.';
+  } else if (state.longestChain > 0) {
+    winner = state.rng() < 0.5 ? 0 : 1;
+    reason = 'Imbang — pemenang diundi dari rantai terpanjang.';
+  }
+  state.winner = winner;
+  state.winReason = reason;
+  const name = winner >= 0 ? TEAMS[winner === 0 ? state.homeIdx : state.awayIdx].name : '—';
+  say(state, `FULL TIME! ${name} juara laga ini.`);
+  return EVENT_FULLTIME;
+}
+
+function stepPenalty(state, input, dt) {
+  const pen = state.penalty;
+  if (!pen) return EVENT_NONE;
+  pen.timer += dt;
+  if (pen.stage === 'aim') {
+    if (input.mouseX !== undefined) {
+      pen.aimX = clamp(input.mouseX, PITCH.x + PITCH.w - 60, PITCH.x + PITCH.w + 10);
+      pen.aimY = clamp(input.mouseY, GOAL_CY - GOAL_HALF + 8, GOAL_CY + GOAL_HALF - 8);
+    }
+    if (input.shoot || input.mousePass) {
+      pen.stage = 'flight';
+      pen.timer = 0;
+      pen.keeperZone = Math.floor(state.rng() * 3); // 0 kiri, 1 tengah, 2 kanan
+      const aimZone = pen.aimY < GOAL_CY - 20 ? 0 : pen.aimY > GOAL_CY + 20 ? 2 : 1;
+      pen.scored = pen.keeperZone !== aimZone || state.rng() < 0.35;
+      pen.ballX = PITCH.x + PITCH.w - 150;
+      pen.ballY = GOAL_CY;
+    }
+    return EVENT_NONE;
+  }
+  if (pen.stage === 'flight') {
+    const t = Math.min(1, pen.timer / 0.45);
+    pen.ballX = (PITCH.x + PITCH.w - 150) + (pen.aimX - (PITCH.x + PITCH.w - 150)) * t;
+    pen.ballY = GOAL_CY + (pen.aimY - GOAL_CY) * t;
+    pen.keeperX = PITCH.x + PITCH.w - 8;
+    pen.keeperY = GOAL_CY + (pen.keeperZone - 1) * 34 * t;
+    if (pen.timer >= 0.45) {
+      pen.stage = 'result';
+      pen.timer = 0;
+      if (pen.scored) {
+        if (pen.turn === 'home') pen.homePen += 1;
+        else pen.awayPen += 1;
+        say(state, `Penalti ${pen.turn === 'home' ? 'GARUDA' : 'lawan'}: GOL!`);
+      } else {
+        state.saves += 1;
+        say(state, `Penalti ${pen.turn === 'home' ? 'GARUDA' : 'lawan'}: DISELAMATKAN kiper!`);
       }
     }
+    return EVENT_NONE;
   }
-  for (const p of all) {
-    p.x = clamp(p.x, PITCH.x + 8, PITCH.x + PITCH.w - 8);
-    p.y = clamp(p.y, PITCH.y + 8, PITCH.y + PITCH.h - 8);
-  }
-}
-
-function updateControlled(state, input, dt) {
-  const p = state.homePlayers[state.controlled];
-  if (!p) return;
-  // Switch control to the home player nearest the ball when we don't have it.
-  if (!state.ball.owner || state.ball.owner.team !== 'home') {
-    const near = nearestPlayer(state.homePlayers.filter((q) => q.role !== 'GK'), state.ball.x, state.ball.y);
-    if (near) state.controlled = state.homePlayers.indexOf(near);
-  }
-  const me = state.homePlayers[state.controlled];
-  const mx = input.move?.x ?? 0;
-  const my = input.move?.y ?? 0;
-  if (mx !== 0 || my !== 0) {
-    const len = Math.hypot(mx, my) || 1;
-    const s = speedOf(me);
-    me.x += (mx / len) * s * dt;
-    me.y += (my / len) * s * dt;
-    me.face = mx !== 0 ? Math.sign(mx) : me.face;
-    me.stamina = clamp(me.stamina - 2.2 * dt, 8, 100);
-    me.x = clamp(me.x, PITCH.x + 8, PITCH.x + PITCH.w - 8);
-    me.y = clamp(me.y, PITCH.y + 8, PITCH.y + PITCH.h - 8);
-  } else {
-    me.stamina = clamp(me.stamina + 4.5 * dt, 8, 100);
-  }
-  if (input.pass && state.ball.owner === me) {
-    if (input.passPoint) doPass(state, input.passPoint.x, input.passPoint.y);
-    else doPass(state);
-  }
-  if (input.shoot && state.ball.owner === me) {
-    doShoot(state);
-  }
-}
-
-/** A defender tight on the ball carrier can win it back: tackling is how
- * possession changes without a pass, and a tackle breaks the chain. */
-function tackleCheck(state) {
-  const ball = state.ball;
-  if (!ball.owner || state.phase !== 'play') return;
-  const carrier = ball.owner;
-  const foes = teamPlayers(state, otherTeam(carrier.team));
-  for (const foe of foes) {
-    if (foe.role === 'GK') continue;
-    if (dist(foe.x, foe.y, carrier.x, carrier.y) < 18 && state.rng.chance(0.008)) {
-      carrier.hasBall = false;
-      ball.owner = foe;
-      foe.hasBall = true;
-      ball.lastTouch = foe.team;
-      breakChain(state, `${foe.name} merebut bola`);
-      say(state, `${foe.name} merebut bola dari ${carrier.name}!`);
-      return;
+  // result stage
+  if (pen.timer >= 1.3) {
+    if (pen.turn === 'home') pen.homeKicks += 1;
+    else pen.awayKicks += 1;
+    const done = pen.homeKicks >= 5 && pen.awayKicks >= 5;
+    const earlyHome = pen.homePen > pen.awayPen + (5 - pen.awayKicks);
+    const earlyAway = pen.awayPen > pen.homePen + (5 - pen.homeKicks);
+    if (done || earlyHome || earlyAway) {
+      state.homePoints = pen.homePen;
+      state.awayPoints = pen.awayPen;
+      state.homeGoals = pen.homePen;
+      state.awayGoals = pen.awayPen;
+      state.winner = pen.homePen === pen.awayPen ? -1 : pen.homePen > pen.awayPen ? 0 : 1;
+      state.winReason = 'Adu penalti menentukan juara.';
+      state.phase = 'fulltime';
+      say(state, `FULL TIME! Adu penalti ${pen.homePen}-${pen.awayPen}.`);
+      return EVENT_FULLTIME;
     }
+    pen.turn = pen.turn === 'home' ? 'away' : 'home';
+    pen.stage = 'aim';
+    pen.timer = 0;
+    pen.aimX = PITCH.x + PITCH.w - 6;
+    pen.aimY = GOAL_CY;
+    pen.ballX = PITCH.x + PITCH.w - 150;
+    pen.ballY = GOAL_CY;
+    pen.keeperY = GOAL_CY;
+    state.penaltyRound = pen.homeKicks + pen.awayKicks + 1;
   }
+  return EVENT_NONE;
 }
 
-/** Advance the match by dt seconds of real time. `input` is the user's control. */
-export function stepMatch(state, dt, input = {}) {
-  if (state.phase === 'fulltime') return;
-  if (state.mode === 'penalty') {
-    stepShootout(state, dt, input);
-    return;
-  }
-  state.phaseT += dt;
-  if (state.phase === 'kickoff') {
-    if (state.phaseT >= 0.9) {
-      state.phase = 'play';
-      state.phaseT = 0;
-      state.events.push({ type: 'whistle' });
-    }
-    return;
-  }
-  if (state.phase === 'goal') {
-    if (state.phaseT >= 2.6) {
-      // The team that conceded kicks off.
-      resetKickoff(state, otherTeam(state.ball.lastTouch));
-    }
-    return;
-  }
-  // phase === 'play'
-  state.clock += dt; // 1 real second = 1 match minute
-  updateControlled(state, input, dt);
-  const all = [...state.homePlayers, ...state.awayPlayers];
-  for (const p of all) {
-    if (p === state.homePlayers[state.controlled]) continue;
-    aiMovePlayer(state, p, dt, state.ball.owner?.team ?? null);
-  }
-  separatePlayers(state);
-  stepBall(state, dt);
-  tackleCheck(state);
-
-  // Match can end: full time, or first-to-3 in Exhibition.
-  const firstToReached = state.firstTo !== null && (state.goals.home >= state.firstTo || state.goals.away >= state.firstTo);
-  if (state.clock >= state.duration || firstToReached) {
-    endMatch(state, firstToReached ? 'first-to-3' : 'fulltime');
-  }
-}
-
-function endMatch(state, reason) {
-  state.phase = 'fulltime';
-  state.phaseT = 0;
-  state.clock = Math.min(state.clock, state.duration);
-  const h = state.points.home;
-  const a = state.points.away;
-  state.winner = h === a ? 'draw' : h > a ? 'home' : 'away';
-  say(state, reason === 'first-to-3'
-    ? `Tiga gol pertama! ${state[state.winner].name} memenangkan laga.`
-    : `Peluit panjang! ${state.winner === 'draw' ? 'Laga berakhir imbang.' : `${state[state.winner].name} memenangkan laga.`}`);
-  state.events.push({ type: 'whistle', times: 3 });
-}
-
-// ---- Penalty shootout -------------------------------------------------------
-
-function createShootoutState(rng) {
-  return {
+export function startPenaltyShootout(state) {
+  state.phase = 'penalty';
+  state.penalty = {
+    turn: 'home',
+    stage: 'aim',
+    timer: 0,
+    round: 1,
     homeKicks: 0,
     awayKicks: 0,
-    homeGoals: 0,
-    awayGoals: 0,
-    turn: 'home', // who shoots now
-    phase: 'aim', // aim | flight | result | done
-    phaseT: 0,
-    aim: { col: 1, row: 1 }, // 3x3 grid over the goal mouth
-    keeperDive: { col: 1, row: 1 },
-    lastResult: null,
-    winner: null,
-    round: 1,
+    homePen: 0,
+    awayPen: 0,
+    aimX: PITCH.x + PITCH.w - 6,
+    aimY: GOAL_CY,
+    keeperZone: 1,
+    keeperX: PITCH.x + PITCH.w - 8,
+    keeperY: GOAL_CY,
+    ballX: PITCH.x + PITCH.w - 150,
+    ballY: GOAL_CY,
+    scored: false,
   };
+  state.penaltyRound = 1;
+  say(state, 'Adu penalti! Arahkan dengan mouse, Spasi/klik untuk menendang.');
 }
 
-/** One kick: aim cell vs keeper dive cell; same cell usually saved. */
-function resolveKick(state) {
-  const s = state.shootout;
-  const same = s.aim.col === s.keeperDive.col && s.aim.row === s.keeperDive.row;
-  const scored = !same || state.rng.chance(0.22);
-  if (s.turn === 'home') {
-    s.homeKicks++;
-    if (scored) s.homeGoals++;
-  } else {
-    s.awayKicks++;
-    if (scored) s.awayGoals++;
+/** Advance the match one fixed step. `input` carries the human player's intent. */
+export function stepMatch(state, input, dt = STEP) {
+  let events = EVENT_NONE;
+  // Confetti and rain always fall; the crowd calms down after a goal.
+  for (const c of state.confetti) {
+    c.x += c.vx * dt;
+    c.y += c.vy * dt;
+    c.vy += 30 * dt;
+    c.life -= dt;
   }
-  s.lastResult = { turn: s.turn, scored, aim: { ...s.aim }, dive: { ...s.keeperDive } };
-  say(state, scored
-    ? `Penalti ${s.turn === 'home' ? state.home.name : state.away.name}: GOL!`
-    : `Penalti ${s.turn === 'home' ? state.home.name : state.away.name}: GAGAL — kiper membaca arahnya!`);
-  state.events.push({ type: scored ? 'goal' : 'save' });
-  const decided = shootoutDecided(s);
-  if (decided) {
-    s.winner = decided;
-    state.winner = decided;
-    state.phase = 'fulltime';
-    state.phaseT = 0;
-    say(state, `${state[decided].name} memenangkan adu penalti ${s.homeGoals}-${s.awayGoals}!`);
-    state.events.push({ type: 'whistle', times: 3 });
-  }
-}
-
-function shootoutDecided(s) {
-  const hLeft = 5 - s.homeKicks;
-  const aLeft = 5 - s.awayKicks;
-  if (s.homeKicks >= 5 && s.awayKicks >= 5) {
-    if (s.homeGoals !== s.awayGoals) return s.homeGoals > s.awayGoals ? 'home' : 'away';
-    return null; // sudden death continues
-  }
-  if (s.homeGoals > s.awayGoals + aLeft) return 'home';
-  if (s.awayGoals > s.homeGoals + hLeft) return 'away';
-  return null;
-}
-
-function stepShootout(state, dt, input) {
-  const s = state.shootout;
-  if (!s || s.phase === 'done' || state.phase === 'fulltime') return;
-  s.phaseT += dt;
-  if (s.phase === 'aim') {
-    if (s.turn === 'home') {
-      // User aims with arrows/mouse, confirms with Space or click.
-      if (input.aim) {
-        s.aim.col = clamp(input.aim.col, 0, 2);
-        s.aim.row = clamp(input.aim.row, 0, 2);
+  state.confetti = state.confetti.filter((c) => c.life > 0 && c.y < 720);
+  state.crowd = Math.max(0, state.crowd - dt * 0.12);
+  if (state.weather === 'rain') {
+    for (const r of state.rain) {
+      r.y += r.s * dt;
+      r.x -= 40 * dt;
+      if (r.y > 720) {
+        r.y = -10;
+        r.x = state.rng() * 1280;
       }
-      if (input.confirm) {
-        // Keeper dives: weighted toward the corners.
-        s.keeperDive = {
-          col: state.rng.pick([0, 0, 1, 2, 2]),
-          row: state.rng.pick([0, 0, 1, 1, 2]),
-        };
-        s.phase = 'flight';
-        s.phaseT = 0;
-        state.events.push({ type: 'kick' });
+    }
+  }
+
+  if (state.phase === 'goal') {
+    state.goalTimer -= dt;
+    if (state.goalTimer <= 0) {
+      if (state.pendingFulltime) return endMatch(state);
+      kickoff(state, state.goalTeam === 0 ? 1 : 0);
+      state.phase = 'play';
+      say(state, 'Kick-off lagi. Rantai kembali dari nol.');
+    }
+    return EVENT_NONE;
+  }
+  if (state.phase === 'fulltime') return EVENT_NONE;
+  if (state.phase === 'penalty') return stepPenalty(state, input, dt);
+
+  // The clock runs: one real second is one match minute, 90 seconds a match.
+  state.time += dt;
+  if (state.time >= MATCH_SECONDS) {
+    state.time = MATCH_SECONDS;
+    return endMatch(state);
+  }
+
+  const ball = state.ball;
+  const home = state.home;
+  const away = state.away;
+  const controlled = home[state.controlled];
+  const owner = ball.owner;
+  const userHasBall = owner && teamOf(state, owner) === 0;
+
+  // --- human player: move, sprint while pressing, stamina ---
+  // Sprint is automatic: chasing the carrier without possession sprints
+  // (PRESSING) and drains stamina; holding shape refills it.
+  const moving = input.mx !== 0 || input.my !== 0;
+  const chase = !userHasBall && owner && dist(controlled.x, controlled.y, owner.x, owner.y) < 280 && moving;
+  const sprint = chase;
+  controlled.sprinting = sprint;
+  const staminaFactor = 0.72 + (controlled.stamina / 100) * 0.28;
+  const speed = controlled.speed * (sprint ? 1.35 : 1) * staminaFactor;
+  if (input.mx !== 0 || input.my !== 0) {
+    controlled.x += input.mx * speed * dt;
+    controlled.y += input.my * speed * dt;
+    controlled.x = clamp(controlled.x, PITCH.x, PITCH.x + PITCH.w);
+    controlled.y = clamp(controlled.y, PITCH.y, PITCH.y + PITCH.h);
+  }
+  if (sprint) controlled.stamina = Math.max(0, controlled.stamina - 14 * dt);
+  else controlled.stamina = Math.min(100, controlled.stamina + 7 * dt);
+  state.pressing = chase;
+
+  // --- human actions: pass / shoot / click-pass ---
+  if (owner === controlled) {
+    if (input.pass) {
+      const dirX = input.mx !== 0 || input.my !== 0 ? input.mx : 1;
+      const dirY = input.mx !== 0 || input.my !== 0 ? input.my : 0;
+      const target = bestPassTarget(state, controlled, dirX, dirY);
+      if (target) {
+        passTo(state, controlled, target);
+        events |= EVENT_PASS;
+        say(state, `Operan ${controlled.name.split(' ')[0]} ke ${target.name.split(' ')[0]}.`);
+      }
+    } else if (input.shoot) {
+      events |= shootAtGoal(state, controlled);
+      say(state, `${controlled.name.split(' ')[0]} MELEPAS TEMBAKAN!`);
+    } else if (input.mousePass) {
+      const dirX = input.mouseX - controlled.x;
+      const dirY = input.mouseY - controlled.y;
+      const len = Math.hypot(dirX, dirY) || 1;
+      const target = bestPassTarget(state, controlled, dirX / len, dirY / len);
+      if (target) {
+        passTo(state, controlled, target);
+        events |= EVENT_PASS;
+      }
+    }
+  }
+
+  // --- AI teammates: hold shape, drift toward the ball, support the carrier ---
+  const allPlayers = [...home, ...away];
+  for (const p of allPlayers) {
+    if (p === controlled) continue;
+    const myTeam = teamOf(state, p);
+    const mates = myTeam === 0 ? home : away;
+    const foes = myTeam === 0 ? away : home;
+    const isKeeper = p.role === 'GK';
+    let tx = p.homeX + PITCH.x + (ball.x - (PITCH.x + p.homeX)) * 0.22;
+    let ty = p.homeY + PITCH.y + (ball.y - (PITCH.y + p.homeY)) * 0.22;
+    if (isKeeper) {
+      const goalX = myTeam === 0 ? PITCH.x + 26 : PITCH.x + PITCH.w - 26;
+      tx = goalX;
+      ty = clamp(ball.y, GOAL_CY - 70, GOAL_CY + 70);
+    } else if (ball.owner && teamOf(state, ball.owner) !== myTeam) {
+      // Defending: the closest outfield player hunts the carrier.
+      const closest = nearestPlayer(mates.filter((m) => m.role !== 'GK'), ball.x, ball.y, null);
+      if (closest === p) {
+        tx = ball.x;
+        ty = ball.y;
+      }
+    } else if (ball.owner === p) {
+      // AI carrier: dribble upfield, then lay it off to the human.
+      const goalX = myTeam === 0 ? PITCH.x + PITCH.w : PITCH.x;
+      const dGoal = dist(p.x, p.y, goalX, GOAL_CY);
+      state.passHold += dt;
+      if (dGoal < 300 && state.rng() < 0.02) {
+        events |= shootAtGoal(state, p);
+        say(state, `${p.name.split(' ')[0]} menembak dari jauh!`);
+      } else if (state.passHold > 0.9) {
+        const human = home[state.controlled];
+        if (myTeam === 0 && human !== p) {
+          passTo(state, p, human);
+          events |= EVENT_PASS;
+          state.passHold = 0;
+        } else if (myTeam === 1) {
+          const mate = bestPassTarget(state, p, myTeam === 0 ? 1 : -1, 0);
+          if (mate) {
+            passTo(state, p, mate);
+            events |= EVENT_PASS;
+            state.passHold = 0;
+          }
+        }
+      }
+      tx = p.x + (myTeam === 0 ? 60 : -60) * dt * 10;
+      ty = p.y;
+    } else if (!ball.owner) {
+      // The pass target runs to meet the ball's landing point; everyone
+      // else chases the ball itself.
+      if (ball.passTarget === p) {
+        tx = ball.x + ball.vx * 0.3;
+        ty = ball.y + ball.vy * 0.3;
+      } else {
+        const closest = nearestPlayer(mates.filter((m) => m.role !== 'GK'), ball.x, ball.y, null);
+        if (closest === p) {
+          tx = ball.x;
+          ty = ball.y;
+        }
+      }
+    }
+    const sp = p.speed * (0.72 + (p.stamina / 100) * 0.28);
+    movePlayer(p, tx, ty, dt, sp);
+    p.stamina = Math.min(100, p.stamina + 5 * dt);
+  }
+
+  // --- tackle: a defender glued to the carrier for 1.4 s wins the ball ---
+  if (ball.owner) {
+    const ownerTeam = teamOf(state, ball.owner);
+    const foes = ownerTeam === 0 ? away : home;
+    const hunter = nearestPlayer(foes, ball.owner.x, ball.owner.y, null);
+    if (hunter && dist(hunter.x, hunter.y, ball.owner.x, ball.owner.y) < 15) {
+      state.tackleTimer += dt;
+      if (state.tackleTimer > 1.4) {
+        if (state.chain > 0) events |= EVENT_CHAIN_BREAK;
+        state.chain = 0;
+        state.possession = teamOf(state, hunter);
+        ball.owner = hunter;
+        ball.lastTouch = null;
+        state.tackleTimer = 0;
+        say(state, `Direbut! ${hunter.name.split(' ')[0]} merebut bola.`);
       }
     } else {
-      // AI shoots; the user dives with the keeper.
-      s.aim = { col: state.rng.int(0, 2), row: state.rng.int(0, 2) };
-      if (input.aim) {
-        s.keeperDive.col = clamp(input.aim.col, 0, 2);
-        s.keeperDive.row = clamp(input.aim.row, 0, 2);
+      state.tackleTimer = 0;
+    }
+  }
+
+  // --- ball: dribble, flight, wind, bounce, trail ---
+  if (ball.owner) {
+    ball.x = ball.owner.x;
+    ball.y = ball.owner.y;
+    ball.z = 0;
+    ball.trail.push({ x: ball.x, y: ball.y, z: 0 });
+  } else {
+    ball.freeTime += dt;
+    ball.vx += state.wind.x * dt * (ball.z > 0 ? 1 : 0.25);
+    ball.vy += state.wind.y * dt * (ball.z > 0 ? 1 : 0.25);
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    if (ball.z > 0 || ball.vz !== 0) {
+      ball.z += ball.vz * dt;
+      ball.vz -= 520 * dt;
+      if (ball.z <= 0) {
+        ball.z = 0;
+        if (Math.abs(ball.vz) > 60) ball.vz = -ball.vz * 0.45;
+        else ball.vz = 0;
       }
-      if (input.confirm || s.phaseT > 4) {
-        s.phase = 'flight';
-        s.phaseT = 0;
-        state.events.push({ type: 'kick' });
+    }
+    const friction = state.weather === 'rain' ? 0.55 : 0.4;
+    ball.vx *= 1 - friction * dt;
+    ball.vy *= 1 - friction * dt;
+    // A pass settles at its target's feet instead of rolling away.
+    if (ball.passTarget) {
+      const dTarget = dist(ball.x, ball.y, ball.passTarget.x, ball.passTarget.y);
+      if (dTarget < 80) {
+        ball.vx *= 1 - 2.2 * dt;
+        ball.vy *= 1 - 2.2 * dt;
       }
     }
-    return;
+    ball.trail.push({ x: ball.x, y: ball.y, z: ball.z });
   }
-  if (s.phase === 'flight') {
-    if (s.phaseT >= 0.7) {
-      resolveKick(state);
-      if (state.phase === 'fulltime') {
-        s.phase = 'done';
-        return;
+  const trailMax = 8 + Math.min(state.chain, 9) * 2;
+  while (ball.trail.length > trailMax) ball.trail.shift();
+
+  // --- loose ball: first player to it owns it ---
+  // The player who just kicked it cannot take it straight back. The intended
+  // receiver traps the pass cleanly from further out, even while it is still
+  // in the air; anyone else must meet a ball on the ground.
+  if (!ball.owner) {
+    for (const p of allPlayers) {
+      if (p === ball.lastTouch && ball.freeTime < 0.35) continue;
+      const pTeam = teamOf(state, p);
+      // A fresh pass leaves the foot cleanly: opponents cannot cut it in
+      // its first 0.15 s.
+      if (ball.passTeam >= 0 && ball.freeTime < 0.15 && pTeam !== ball.passTeam) continue;
+      const isTarget = p === ball.passTarget;
+      const catchR = isTarget ? 30 : 17;
+      const catchZ = isTarget ? 80 : 24;
+      if (ball.z >= catchZ) continue;
+      if (dist(p.x, p.y, ball.x, ball.y) < catchR) {
+        if (ball.shot) {
+          // Keeper save: a keeper close to a shot smothers it.
+          if (p.role === 'GK' || state.rng() < 0.5) {
+            ball.owner = p;
+            ball.vx = 0;
+            ball.vy = 0;
+            ball.vz = 0;
+            ball.z = 0;
+            ball.shot = false;
+            ball.passTeam = -1;
+            ball.passTarget = null;
+            if (state.chain > 0) {
+              state.chain = 0;
+              events |= EVENT_CHAIN_BREAK;
+            }
+            if (p.role === 'GK') {
+              state.saves += 1;
+              events |= EVENT_SAVE;
+              say(state, `PENYELAMATAN! Kiper ${p.name.split(' ')[0]} menangkap bola.`);
+            }
+            state.possession = pTeam;
+            break;
+          }
+        }
+        if (ball.passTeam === pTeam) {
+          // Teammate takes the pass: the chain grows by one link.
+          state.chain += 1;
+          state.longestChain = Math.max(state.longestChain, state.chain);
+          state.passes += 1;
+          state.possession = pTeam;
+          say(state, `Rantai x${state.chain} — operan beruntun!`);
+          events |= EVENT_PASS;
+        } else {
+          // Interception: the chain snaps.
+          if (state.chain > 0) {
+            events |= EVENT_CHAIN_BREAK;
+            say(state, 'Rantai putus! Bola direbut lawan.');
+          }
+          state.chain = 0;
+          state.possession = pTeam;
+        }
+        ball.owner = p;
+        ball.vx = 0;
+        ball.vy = 0;
+        ball.vz = 0;
+        ball.z = 0;
+        ball.shot = false;
+        ball.passTeam = -1;
+        ball.passTarget = null;
+        break;
       }
-      s.phase = 'result';
-      s.phaseT = 0;
-    }
-    return;
-  }
-  if (s.phase === 'result') {
-    if (s.phaseT >= 1.4) {
-      s.turn = s.turn === 'home' ? 'away' : 'home';
-      if (s.turn === 'home') s.round++;
-      s.phase = 'aim';
-      s.phaseT = 0;
-      s.aim = { col: 1, row: 1 };
-      s.keeperDive = { col: 1, row: 1 };
     }
   }
-}
 
-// ---- Piala Nusantara (knockout cup) ----------------------------------------
-
-/** 8-team single-elimination bracket; the user's team plays every round. */
-export function createCup(userTeamIdx, rng) {
-  const others = TEAMS.map((_, i) => i).filter((i) => i !== userTeamIdx);
-  // Shuffle the others, keep 7: an 8-team bracket with the user in slot 0.
-  for (let i = others.length - 1; i > 0; i--) {
-    const j = Math.floor(rng.next() * (i + 1));
-    [others[i], others[j]] = [others[j], others[i]];
-  }
-  const bracket = [userTeamIdx, ...others.slice(0, 7)];
-  return { bracket, round: 0, results: [], champion: null, userOut: false };
-}
-
-export function cupOpponent(cup) {
-  // User is bracket[0]; opponent is the next team in the current round's pairing.
-  const roundSize = 8 >> cup.round;
-  const pairBase = 0;
-  return cup.bracket[pairBase + 1];
-}
-
-export function simulateCupMatch(rng, aIdx, bIdx) {
-  const a = TEAMS[aIdx];
-  const b = TEAMS[bIdx];
-  const aGoals = Math.max(0, Math.round((a.attack - b.defense) / 22 + rng.range(0, 3)));
-  const bGoals = Math.max(0, Math.round((b.attack - a.defense) / 22 + rng.range(0, 3)));
-  if (aGoals === bGoals) return { a: aGoals + 1, b: bGoals, penalties: true };
-  return { a: aGoals, b: bGoals, penalties: false };
-}
-
-/** After a cup match ends: advance the bracket, or end the cup run. */
-export function advanceCup(state) {
-  const cup = state.cup;
-  if (!cup) return null;
-  const userWon = state.winner === 'home';
-  cup.results.push({
-    round: CUP_ROUNDS[cup.round],
-    home: state.home.name,
-    away: state.away.name,
-    goals: { ...state.goals },
-    points: { ...state.points },
-    userWon,
-  });
-  if (!userWon) {
-    cup.userOut = true;
-    return 'out';
-  }
-  // Simulate the other ties of this round.
-  const roundSize = 8 >> cup.round;
-  const nextBracket = [cup.bracket[0]];
-  for (let i = 2; i < roundSize; i += 2) {
-    const r = simulateCupMatch(state.rng, cup.bracket[i], cup.bracket[i + 1]);
-    nextBracket.push(r.a > r.b ? cup.bracket[i] : cup.bracket[i + 1]);
-  }
-  cup.bracket = nextBracket;
-  cup.round++;
-  if (cup.round >= CUP_ROUNDS.length) {
-    cup.champion = cup.bracket[0];
-    return 'champion';
-  }
-  return 'next';
-}
-
-// ---- Bot input for Node play-tests ------------------------------------------
-
-/** Simple bot: chase the ball, pass when crowded, shoot when close. */
-export function botInput(state) {
-  const me = state.homePlayers[state.controlled];
-  if (!me || state.phase !== 'play') return { move: { x: 0, y: 0 } };
-  const ball = state.ball;
-  const input = { move: { x: 0, y: 0 }, pass: false, shoot: false };
-  const hasBall = ball.owner === me;
-  if (hasBall) {
-    const goalX = PITCH.x + PITCH.w;
-    const dGoal = Math.abs(goalX - me.x);
-    if (dGoal < 300) {
-      input.shoot = true;
-      return input;
+  // --- goals, goal kicks, side bounces ---
+  if (!ball.owner) {
+    if (ball.x <= PITCH.x || ball.x >= PITCH.x + PITCH.w) {
+      const inMouth = Math.abs(ball.y - GOAL_CY) < GOAL_HALF;
+      if (inMouth && ball.z < 55) {
+        const team = ball.x <= PITCH.x ? 1 : 0;
+        return events | goalScored(state, team);
+      }
+      // Wide of the goal: goal kick to the defending keeper.
+      const defending = ball.x <= PITCH.x ? 0 : 1;
+      const keeper = (defending === 0 ? home : away)[0];
+      ball.owner = keeper;
+      ball.x = keeper.x;
+      ball.y = keeper.y;
+      ball.z = 0;
+      ball.vx = 0;
+      ball.vy = 0;
+      ball.vz = 0;
+      ball.shot = false;
+      ball.passTeam = -1;
+      if (state.chain > 0) {
+        state.chain = 0;
+        events |= EVENT_CHAIN_BREAK;
+      }
+      state.possession = defending;
+      say(state, 'Tendangan gawang. Rantai putus.');
     }
-    const foe = nearestPlayer(state.awayPlayers, me.x, me.y);
-    if (foe && dist(foe.x, foe.y, me.x, me.y) < 90) {
-      input.pass = true;
-      return input;
+    if (ball.y <= PITCH.y || ball.y >= PITCH.y + PITCH.h) {
+      ball.vy *= -0.55;
+      ball.y = clamp(ball.y, PITCH.y + 2, PITCH.y + PITCH.h - 2);
     }
-    input.move = { x: 1, y: me.y > CENTER.y ? -0.3 : 0.3 };
-    return input;
   }
-  const dx = ball.x - me.x;
-  const dy = ball.y - me.y;
-  const d = Math.hypot(dx, dy) || 1;
-  input.move = { x: dx / d, y: dy / d };
-  return input;
+
+  // --- control follows the ball when our team has it ---
+  if (state.possession === 0 && (!ball.owner || teamOf(state, ball.owner) === 0)) {
+    state.controlled = nearestOutfield(home, ball.x, ball.y);
+  } else if (state.possession === 1) {
+    state.controlled = nearestOutfield(home, ball.x, ball.y);
+  }
+
+  return events;
+}
+
+/** Human-readable clock: one real second is one match minute. */
+export function clockText(time) {
+  const m = Math.floor(time);
+  const s = Math.floor((time - m) * 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/** Current ball speed in km/h for the HUD (0 when dribbled). */
+export function currentBallKmh(state) {
+  const b = state.ball;
+  if (b.owner) return 0;
+  return ballKmh(Math.hypot(b.vx, b.vy));
 }

@@ -1,1 +1,1 @@
-{"type":"module"}
+{"description":"GARUDA STRIKERS — Rantai Operan: a soccer game where every consecutive pass speeds the ball up and multiplies the goal's value.","name":"garuda-strikers","private":true,"scripts":{"serve":"node ../serve.ts"},"type":"module","version":"2.0.0"}
